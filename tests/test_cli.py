@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "target" / "debug" / "review-team-bot"
 HEAD_SHA = "a" * 40
 BASE_SHA = "b" * 40
+MANIFEST_SHA = "c" * 40
 ADR_SHA = "24f5a55cced1539c86523917956adf9837479a64"
 
 
@@ -39,6 +40,7 @@ class ReviewTeamBotCliTests(unittest.TestCase):
         conciseness_fail: bool = True,
         fail_model: str = "",
         decisions_refusal: bool = False,
+        remote_manifest_json: str = "",
     ) -> None:
         gh_script = f"""#!/usr/bin/env python3
 import json, os, sys
@@ -75,6 +77,8 @@ elif path.startswith("repos/acme/web/contents/src/form.tsx"):
 elif path.startswith("repos/mazzdevs/mazzdevs-swe-preferences/contents/adr/"):
     adr_file = path.split("?")[0].rsplit("/", 1)[-1]
     sys.stdout.write(f"# {{adr_file}}\\n\\n## Decision\\nKeep invariants enforced at the upstream gate.\\n")
+elif path.startswith(f"repos/acme/standards/contents/review-team.json?ref={MANIFEST_SHA}"):
+    sys.stdout.write({remote_manifest_json!r})
 else:
     sys.stderr.write("unexpected gh api path: " + path + "\\n")
     sys.exit(3)
@@ -185,7 +189,13 @@ else:
 """
         write_executable(self.shims / "curl", curl_script)
 
-    def run_bot(self, args: list[str], *, api_key: str | None = "test-openrouter-key-123456", extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    def run_bot(
+        self,
+        args: list[str],
+        *,
+        api_key: str | None = "test-openrouter-key-123456",
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env["PATH"] = f"{self.shims}:{env['PATH']}"
         if api_key is None:
@@ -202,7 +212,19 @@ else:
             capture_output=True,
         )
 
-    def test_parallel_workers_merge_and_byok_cost(self) -> None:
+    def test_manifest_validate_and_list(self) -> None:
+        res_val = self.run_bot(["manifest", "validate"], api_key=None)
+        self.assertEqual(res_val.returncode, 0, res_val.stderr)
+        self.assertIn("default-review-team", res_val.stdout)
+        self.assertIn("correctness", res_val.stdout)
+        self.assertIn("conciseness", res_val.stdout)
+
+        res_list = self.run_bot(["manifest", "list", "--all"], api_key=None)
+        self.assertEqual(res_list.returncode, 0, res_list.stderr)
+        self.assertIn("z-ai/glm-5.4", res_list.stdout)
+        self.assertIn("anthropic/claude-sonnet-5.5", res_list.stdout)
+
+    def test_parallel_workers_merge_provenance_and_byok_cost(self) -> None:
         out_dir = self.root / "run-parallel"
         res = self.run_bot([
             "review",
@@ -213,6 +235,8 @@ else:
         self.assertEqual(res.returncode, 2, res.stderr)
         report = json.loads((out_dir / "team-report.json").read_text())
         self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["manifest"]["name"], "default-review-team")
+        self.assertEqual(len(report["manifest"]["sha256"]), 64)
         self.assertEqual(report["totals"]["workers_spawned"], 2)
         self.assertEqual(report["totals"]["workers_completed"], 2)
         self.assertEqual(report["totals"]["workers_failed"], 0)
@@ -220,28 +244,24 @@ else:
         self.assertAlmostEqual(report["totals"]["reported_cost_usd"], 0.009, places=6)
         self.assertAlmostEqual(report["totals"]["upstream_cost_usd"], 0.014, places=6)
 
-        # Two separate OS worker PIDs
-        pids = [p["worker_pid"] for p in report["personas"]]
+        pids = [a["worker_pid"] for a in report["agents"]]
         self.assertEqual(len(set(pids)), 2)
 
-        # Deterministic severity sorting: HIGH conciseness finding first, LOW correctness second
-        self.assertEqual(report["merged_findings"][0]["persona"], "conciseness")
+        self.assertEqual(report["merged_findings"][0]["agent"], "conciseness")
         self.assertEqual(report["merged_findings"][0]["severity"], "high")
         self.assertEqual(report["merged_findings"][0]["adr_id"], "0005")
-        self.assertEqual(report["merged_findings"][1]["persona"], "correctness")
+        self.assertEqual(report["merged_findings"][1]["agent"], "correctness")
         self.assertEqual(report["merged_findings"][1]["severity"], "low")
 
-        # Conciseness bundle has all 3 ADRs pinned and resolved
         bundle = json.loads((out_dir / "workers" / "conciseness" / "bundle.json").read_text())
         self.assertEqual([a["id"] for a in bundle["adrs"]], ["0003", "0004", "0005"])
 
-        # Private permissions 0700 dir / 0600 files and active.lock released
         self.assertEqual(stat.S_IMODE(out_dir.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE((out_dir / "team-report.json").stat().st_mode), 0o600)
         self.assertFalse((self.state_dir / "active.lock").exists())
 
-        # Markdown report includes BYOK upstream cost and persona badges
         md = (out_dir / "team-report.md").read_text()
+        self.assertIn("**Manifest:** `default-review-team`", md)
         self.assertIn("BYOK upstream `$0.0140`", md)
         self.assertIn("ADR 0005", md)
 
@@ -273,7 +293,7 @@ else:
         self.assertEqual(res.returncode, 0, res.stderr)
         report = json.loads((out_dir / "team-report.json").read_text())
         self.assertEqual(report["verdict"], "DRY_RUN")
-        self.assertEqual(len({p["worker_pid"] for p in report["personas"]}), 2)
+        self.assertEqual(len({a["worker_pid"] for a in report["agents"]}), 2)
         calls = self.log_file.read_text()
         self.assertNotIn("/chat/completions", calls)
         self.assertNotIn("/alpha/decisions", calls)
@@ -288,7 +308,7 @@ else:
             "--budget-usd", "0.001",
         ])
         self.assertEqual(res.returncode, 1)
-        self.assertIn("exceeds --budget-usd", res.stderr)
+        self.assertIn("exceeds budget", res.stderr)
         self.assertNotIn("/chat/completions", self.log_file.read_text())
         self.assertFalse((self.state_dir / "active.lock").exists())
 
@@ -307,48 +327,50 @@ else:
         self.assertEqual(report["totals"]["workers_failed"], 1)
         self.assertEqual(report["totals"]["workers_completed"], 1)
 
-    def test_decisions_api_persona_and_refusal_fail_closed(self) -> None:
-        custom = self.root / "decisions-persona.json"
+    def test_decisions_api_manifest_and_refusal_fail_closed(self) -> None:
+        custom = self.root / "decisions-team.json"
         custom.write_text(json.dumps({
             "schema_version": 1,
-            "name": "fast-gate",
-            "title": "Decisions API Gate",
-            "description": "Fast Decisions API persona",
-            "api": "decisions",
-            "preferred_model": "google/gemini-decision-1",
-            "system_prompt": "Check ADR 0005.",
-            "adrs": [{
-                "id": "0005",
-                "title": "No over-guarding",
-                "source": {
-                    "kind": "github",
-                    "repo": "mazzdevs/mazzdevs-swe-preferences",
-                    "revision": ADR_SHA,
-                    "path": "adr/0005-do-not-re-check-an-invariant-an-upstream-gate-already-guarantees.md"
-                }
-            }]
+            "name": "decisions-team",
+            "description": "Fast Decisions API manifest",
+            "defaults": {"api": "decisions", "model": "google/gemini-decision-1"},
+            "agents": [{
+                "id": "fast-gate",
+                "title": "Decisions API Gate",
+                "description": "Fast Decisions API agent",
+                "system_prompt": "Check ADR 0005.",
+                "adrs": [{
+                    "id": "0005",
+                    "title": "No over-guarding",
+                    "source": {
+                        "kind": "github",
+                        "repo": "mazzdevs/mazzdevs-swe-preferences",
+                        "revision": ADR_SHA,
+                        "path": "adr/0005-do-not-re-check-an-invariant-an-upstream-gate-already-guarantees.md",
+                    },
+                }],
+            }],
         }))
         out_dir = self.root / "run-decisions"
         res = self.run_bot([
             "review",
             "--pr", "acme/web#42",
-            "--persona", str(custom),
+            "--manifest", str(custom),
             "--output", str(out_dir),
             "--state-dir", str(self.state_dir),
         ])
-        self.assertEqual(res.returncode, 2)
+        self.assertEqual(res.returncode, 2, res.stderr)
         report = json.loads((out_dir / "team-report.json").read_text())
         self.assertEqual(report["verdict"], "FAIL")
-        self.assertEqual(report["personas"][0]["score"], 5)
-        self.assertEqual(report["personas"][0]["adr_assessments"][0]["status"], "FAIL")
+        self.assertEqual(report["agents"][0]["score"], 5)
+        self.assertEqual(report["agents"][0]["adr_assessments"][0]["status"], "FAIL")
 
-        # Refusal must fail closed as ERROR
         self.install_shims(decisions_refusal=True)
         out_dir2 = self.root / "run-decisions-refusal"
         res2 = self.run_bot([
             "review",
             "--pr", "acme/web#42",
-            "--persona", str(custom),
+            "--manifest", str(custom),
             "--output", str(out_dir2),
             "--state-dir", str(self.state_dir),
         ])
@@ -357,60 +379,158 @@ else:
         self.assertEqual(report2["verdict"], "ERROR")
 
     def test_missing_api_key_fails_fast_without_creating_lock(self) -> None:
-        out_dir = self.root / "run-nokey"
+        out_dir = self.root / "run-no-key"
         res = self.run_bot(
-            ["review", "--pr", "acme/web#42", "--output", str(out_dir), "--state-dir", str(self.state_dir)],
+            [
+                "review",
+                "--pr", "acme/web#42",
+                "--output", str(out_dir),
+                "--state-dir", str(self.state_dir),
+            ],
             api_key=None,
         )
         self.assertEqual(res.returncode, 1)
         self.assertIn("OPENROUTER_API_KEY", res.stderr)
+        self.assertFalse(out_dir.exists())
         self.assertFalse((self.state_dir / "active.lock").exists())
 
     def test_credential_leak_in_diff_refuses_before_paid_call(self) -> None:
-        secret = "SUPER_SECRET_TEST_TOKEN_987654321"
-        self.install_shims(diff_body=f"diff --git a/a.ts b/a.ts\n+{secret}\n")
-        out_dir = self.root / "run-secret"
-        res = self.run_bot(
-            ["review", "--pr", "acme/web#42", "--output", str(out_dir), "--state-dir", str(self.state_dir)],
-            extra_env={"MY_TEST_SECRET": secret},
-        )
-        self.assertEqual(res.returncode, 1)
-        self.assertIn("credential", res.stderr.lower())
-        self.assertNotIn("/chat/completions", self.log_file.read_text())
-
-    def test_model_for_override_and_local_file_skill(self) -> None:
-        pdir = self.root / "custom-personas"
-        pdir.mkdir()
-        (pdir / "checklist.md").write_text("Check for dead branches.\n", encoding="utf-8")
-        (pdir / "local.json").write_text(json.dumps({
-            "schema_version": 1,
-            "name": "local-reviewer",
-            "title": "Local File Skill Reviewer",
-            "description": "Uses a local markdown skill file",
-            "preferred_model": "z-ai/glm-5.4",
-            "system_prompt": "Review cleanly.",
-            "skills": [{
-                "id": "dead-branch-check",
-                "source": {"kind": "file", "path": "checklist.md"}
-            }],
-            "adrs": []
-        }), encoding="utf-8")
-        out_dir = self.root / "run-override"
+        self.install_shims(diff_body="diff --git a/a.ts b/a.ts\n+const k = 'test-openrouter-key-123456';\n")
+        out_dir = self.root / "run-cred"
         res = self.run_bot([
             "review",
             "--pr", "acme/web#42",
-            "--personas-dir", str(pdir),
-            "--persona", "local",
-            "--model-for", "local-reviewer=google/gemini-3.8-flash",
             "--output", str(out_dir),
             "--state-dir", str(self.state_dir),
-            "--dry-run",
-        ], api_key=None)
+        ])
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("refusing disclosure", res.stderr)
+        self.assertNotIn("/chat/completions", self.log_file.read_text())
+
+    def test_model_for_override_enabled_flag_and_local_file_skill(self) -> None:
+        mdir = self.root / "custom-team"
+        mdir.mkdir()
+        (mdir / "checklist.md").write_text("Check for unused branches.\n", encoding="utf-8")
+        manifest_path = mdir / "team.json"
+        manifest_path.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "name": "custom-team",
+                "description": "Custom manifest with local skill and disabled agent",
+                "defaults": {"model": "z-ai/glm-5.4", "timeout_seconds": 90},
+                "agents": [
+                    {
+                        "id": "local-reviewer",
+                        "title": "Local Reviewer",
+                        "description": "Checks local skill",
+                        "system_prompt": "Review cleanly.",
+                        "skills": [{
+                            "id": "dead-branch-check",
+                            "source": {"kind": "file", "path": "checklist.md"},
+                        }],
+                    },
+                    {
+                        "id": "optional-auditor",
+                        "title": "Optional Auditor",
+                        "description": "Disabled unless selected",
+                        "enabled": False,
+                        "system_prompt": "Audit security.",
+                    },
+                ],
+            }),
+            encoding="utf-8",
+        )
+
+        # Default selection skips enabled:false agent and respects --model-for
+        out_dir = self.root / "run-override"
+        res = self.run_bot(
+            [
+                "review",
+                "--pr", "acme/web#42",
+                "--manifest", str(manifest_path),
+                "--model-for", "local-reviewer=google/gemini-3.8-flash",
+                "--output", str(out_dir),
+                "--state-dir", str(self.state_dir),
+                "--dry-run",
+            ],
+            api_key=None,
+        )
         self.assertEqual(res.returncode, 0, res.stderr)
+        report = json.loads((out_dir / "team-report.json").read_text())
+        self.assertEqual([a["agent"] for a in report["agents"]], ["local-reviewer"])
         bundle = json.loads((out_dir / "workers" / "local-reviewer" / "bundle.json").read_text())
         self.assertEqual(bundle["effective_model"], "google/gemini-3.8-flash")
+        self.assertEqual(bundle["timeout_seconds"], 90)
         self.assertEqual(bundle["skills"][0]["source_ref"], "file:checklist.md")
-        self.assertIn("dead branches", bundle["skills"][0]["content"])
+
+        # Explicit --agent can run an enabled:false agent
+        out_dir2 = self.root / "run-explicit-disabled"
+        res2 = self.run_bot(
+            [
+                "review",
+                "--pr", "acme/web#42",
+                "--manifest", str(manifest_path),
+                "--agent", "optional-auditor",
+                "--output", str(out_dir2),
+                "--state-dir", str(self.state_dir),
+                "--dry-run",
+            ],
+            api_key=None,
+        )
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        report2 = json.loads((out_dir2 / "team-report.json").read_text())
+        self.assertEqual([a["agent"] for a in report2["agents"]], ["optional-auditor"])
+
+    def test_pinned_github_manifest_and_file_source_rejection(self) -> None:
+        valid_remote = json.dumps({
+            "schema_version": 1,
+            "name": "org-standard-team",
+            "description": "Shared org manifest from GitHub",
+            "agents": [{
+                "id": "flash-check",
+                "title": "Flash Checker",
+                "description": "Fast check",
+                "model": "google/gemini-3.8-flash",
+                "system_prompt": "Check fast.",
+            }],
+        })
+        self.install_shims(remote_manifest_json=valid_remote)
+        out_dir = self.root / "run-remote-manifest"
+        ref = f"github:acme/standards@{MANIFEST_SHA}:review-team.json"
+        res = self.run_bot(
+            [
+                "review",
+                "--pr", "acme/web#42",
+                "--manifest", ref,
+                "--output", str(out_dir),
+                "--state-dir", str(self.state_dir),
+                "--dry-run",
+            ],
+            api_key=None,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        report = json.loads((out_dir / "team-report.json").read_text())
+        self.assertEqual(report["manifest"]["name"], "org-standard-team")
+        self.assertEqual(report["manifest"]["source_ref"], ref)
+
+        # Remote manifest referencing a local file must be rejected
+        bad_remote = json.dumps({
+            "schema_version": 1,
+            "name": "bad-remote",
+            "description": "Tries to read local file",
+            "agents": [{
+                "id": "sneaky",
+                "title": "Sneaky",
+                "description": "Bad",
+                "model": "google/gemini-3.8-flash",
+                "system_prompt": "Check.",
+                "skills": [{"id": "s1", "source": {"kind": "file", "path": "secret.md"}}],
+            }],
+        })
+        self.install_shims(remote_manifest_json=bad_remote)
+        res_bad = self.run_bot(["manifest", "validate", "--manifest", ref], api_key=None)
+        self.assertEqual(res_bad.returncode, 1)
+        self.assertIn("remote GitHub manifest cannot reference local file", res_bad.stderr)
 
 
 if __name__ == "__main__":

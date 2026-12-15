@@ -1,71 +1,100 @@
 # review-team-bot
 
-Parallel multi-persona Rust PR review CLI backed by OpenRouter.
+Parallel multi-agent PR review CLI in Rust (`serde` + `serde_json` only), driven by a **single JSON team manifest** (`review-team.json`) and backed by OpenRouter.
 
-Instead of one monolithic prompt, `review-team-bot` snapshots a PR once and launches **one independent Rust child worker process per persona** in parallel. Each persona is defined by a JSON file with its own preferred OpenRouter model, API mode (`chat` or `decisions`), focus areas, skills, and pinned ADRs. When all workers finish, the parent process deterministically merges every finding and cost receipt into `team-report.md` and `team-report.json`.
+Instead of asking one prompt to do everything, `review-team-bot` reads one self-contained manifest defining the team's `agents[]` array, snapshots the PR evidence once, spawns **one independent OS Rust worker process per agent in parallel**, and deterministically merges all findings, ADR assessments, and OpenRouter/BYOK receipts into a unified `team-report.md` and `team-report.json`.
 
-## Default Personas
+- **Visual Plain-English Guide (VAPE Page):** https://vape-pages.dutchie.dev/review-team-bot-guide/
 
-| Persona | Default Model | API | Attached ADRs | Focus |
+## Manifest Standard (`schema_version: 1`)
+
+- Formal specification: [`spec/manifest-v1.md`](spec/manifest-v1.md)
+- Machine-readable JSON Schema (Draft 2020-12): [`schema/review-team.schema.json`](schema/review-team.schema.json)
+- Bundled default manifest: [`review-team.json`](review-team.json)
+
+### Default Team (`review-team.json`)
+
+| Agent | Default Model | API | Attached ADRs | Focus |
 |---|---|---|---|---|
 | `correctness` | `z-ai/glm-5.4` | `chat` | — | Logic bugs, unsafe casts, stale-state hazards, error handling, behavioral regressions |
 | `conciseness` | `anthropic/claude-sonnet-5.5` | `chat` | `0003`, `0004`, `0005` (`mazzdevs/mazzdevs-swe-preferences`) | Over-guarding (redundant invariants already guaranteed upstream), defensive-test bloat, query-cache patching, effect-based form syncing |
 
-Preferred fast/value OpenRouter models for additional or overridden personas: `google/gemini-3.8-flash`, `z-ai/glm-5.4`, and `anthropic/claude-sonnet-5.5`.
+Preferred fast/value OpenRouter models for additional or overridden agents: `google/gemini-3.8-flash`, `z-ai/glm-5.4`, and `anthropic/claude-sonnet-5.5`.
 
-## Requirements
+### Loading a Manifest
 
-- Rust 1.89+ (`cargo`, `rustc`) — dependencies are `serde` and `serde_json` only
-- `gh` (authenticated for GitHub PRs and pinned ADR fetches), `curl`, GNU `timeout`, `sha256sum`, `git` (for `--local-dir`)
-- `OPENROUTER_API_KEY` in the environment (not required for `--dry-run` or `personas`)
+```bash
+# Default ./review-team.json
+review-team-bot manifest validate
+review-team-bot manifest list --all
+
+# Custom local manifest
+review-team-bot manifest validate --manifest path/to/team.json
+
+# Pinned GitHub manifest (40-char commit SHA required; local file sources forbidden)
+review-team-bot review \
+  --pr owner/repo#123 \
+  --manifest github:owner/standards@<40-char-sha>:review-team.json \
+  --output /tmp/review-run
+```
 
 ## Quick Start
+
+Requires Rust 1.89+, `gh` (authenticated), `curl`, GNU `timeout`, `sha256sum`, and `OPENROUTER_API_KEY` (only for live runs; `--dry-run` makes zero paid calls).
 
 ```bash
 cargo build --release --locked
 
-# List or validate persona JSON files
-./target/release/review-team-bot personas list
-./target/release/review-team-bot personas validate
+# Validate the default manifest
+./target/release/review-team-bot manifest validate
 
-# Zero-cost dry run (fetches PR + ADRs + OpenRouter pricing and spawns dry-run Rust workers)
+# Unpaid dry-run (verifies PR snapshot, manifest, ADRs, OpenRouter pricing, and parallel dry-run workers)
 ./target/release/review-team-bot review \
   --pr owner/repo#123 \
   --output /tmp/review-dry-run \
   --dry-run
 
-# Live multi-persona review
-export OPENROUTER_API_KEY="<your-openrouter-api-key>"
-./target/release/review-team-bot review \
+# Live parallel multi-agent review
+OPENROUTER_API_KEY=... ./target/release/review-team-bot review \
   --pr owner/repo#123 \
-  --output /tmp/review-run
+  --pr owner/other-repo#456 \
+  --output /tmp/review-live
 ```
 
-### Common Options
+## CLI Options (`review`)
 
-- `--persona <name|path.json>` — run specific persona(s); omit to run all `.json` files in `--personas-dir`
-- `--personas-dir <dir>` — directory containing persona JSON files (default `./personas`)
-- `--model <provider/id>` — override OpenRouter model for all selected personas
-- `--model-for <persona>=<provider/id>` — override OpenRouter model for one persona (repeatable)
-- `--local-dir <[owner/repo=]path>` — overlay uncommitted/untracked local working-tree edits on top of the PR head
-- `--context <[owner/repo::]path>` — include extra repository files in the shared evidence packet
-- `--budget-usd <usd>` — pre-flight estimated admission budget across all personas (default `4.00`, max `4.00`)
-- `--timeout-seconds <sec>` — per-worker OpenRouter timeout (default `180`, range `30..=1800`)
+- `--pr <owner/repo#num|url>` — PR to review (repeatable for multi-PR sets)
+- `--output <dir>` — fresh `0700` output directory for `evidence.json`, `workers/<agent>/`, `team-report.json`, and `team-report.md`
+- `--manifest <path|github:owner/repo@sha:path>` — single-JSON team manifest (default: `./review-team.json`)
+- `--agent <id>` — deploy only specific agent(s) from the manifest (repeatable; default: all `enabled: true` agents)
+- `--model <provider/id>` — override OpenRouter model for all deployed agents
+- `--model-for <id=provider/id>` — override OpenRouter model for one agent (repeatable)
+- `--local-dir <[owner/repo=]path>` — overlay uncommitted/untracked working-tree edits onto the PR snapshot
+- `--context <[owner/repo::]path>` — include extra repo files in the evidence packet
+- `--budget-usd <usd>` — override pre-flight estimated admission budget across all agents (default from manifest or `4.00`, max `4.00`; not a provider-enforced billing cap)
+- `--timeout-seconds <sec>` — override per-agent OpenRouter call timeout (`30..=1800`)
+- `--state-dir <dir>` — lockfile directory (default: `~/.local/state/review-team-bot`)
+- `--dry-run` — run full snapshot, manifest/ADR resolution, pricing estimate, and parallel dry-run worker processes without making any paid API calls
 
-## Writing a Persona JSON
+## Exit Codes
 
-Place a `<name>.json` file in `personas/` (or pass its path via `--persona`). Skills and ADRs each accept three source kinds:
+- `0` — `PASS` (all workers completed and all blocking agents passed) or `DRY_RUN`
+- `1` — CLI, manifest, auth, credential-check, or pre-flight budget error before workers finished
+- `2` — blocking agent `FAIL` or any worker `ERROR` (fail-closed)
 
-- `{"kind": "inline", "content": "..."}`
-- `{"kind": "file", "path": "relative/path.md"}`
-- `{"kind": "github", "repo": "owner/repo", "revision": "<40-char commit SHA>", "path": "adr/0005.md"}`
+## Security & Cost Guarantees
 
-Set `"api": "decisions"` (e.g. with `"preferred_model": "google/gemini-decision-1"`) to grade via OpenRouter's Decisions API (`/api/alpha/decisions`) instead of Chat Completions.
+- **Zero credential leaks:** refuses to send diffs, manifests, skills, or ADRs containing detected credentials/tokens before any paid API call.
+- **No automatic paid retries or silent model fallback:** failed/timed-out workers record `status: "failed"`, `verdict: "ERROR"`, and exit `2`.
+- **BYOK-aware receipts:** reports both OpenRouter `reported_cost_usd` and BYOK `upstream_cost_usd` per worker and in team totals.
+- **Private artifacts:** `0700` directories, `0600` files, `O_EXCL` `active.lock`.
+- **Pinned external inputs:** all GitHub manifests, skills, and ADRs require immutable 40-char commit SHAs; remote manifests cannot read local `file` sources.
 
-## Safety & Accounting
+## Development
 
-- **Pre-flight budget gate:** fetches OpenRouter public catalogs and estimates total team spend before spawning any paid worker; estimates are not provider-enforced caps.
-- **No automatic retries:** failed workers are recorded fail-closed as `ERROR` and never treated as `PASS`.
-- **Transparent BYOK receipts:** every worker saves `0600` `receipt.json` with both OpenRouter `reported_cost_usd` and `upstream_cost_usd` when present.
-- **Private artifacts & lockfile:** run directories are `0700`, files are `0600`, `OPENROUTER_API_KEY` is stripped from `gh`/`git` calls, and an `O_EXCL` `active.lock` prevents overlapping runs.
-- **Exit codes:** `0` = `PASS` / `DRY_RUN`, `1` = CLI/budget/runtime error, `2` = blocking persona `FAIL` or worker `ERROR`.
+```bash
+rustfmt --edition 2021 --check src/*.rs
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+python3 -m unittest discover -s tests -v
+```

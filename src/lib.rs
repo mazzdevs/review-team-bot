@@ -1,7 +1,7 @@
 pub mod cost;
 pub mod evidence;
+pub mod manifest;
 pub mod model;
-pub mod persona;
 pub mod report;
 pub mod worker;
 
