@@ -91,8 +91,9 @@ with open({str(self.log_file)!r}, "a") as fh:
 
 if url == "https://openrouter.ai/api/v1/models":
     print(json.dumps({{"data": [
-        {{"id": "openai/gpt-5.4", "pricing": {{"prompt": "0.0000025", "completion": "0.000015"}}}},
-        {{"id": "anthropic/claude-sonnet-4.6", "pricing": {{"prompt": "0.000003", "completion": "0.000015"}}}},
+        {{"id": "z-ai/glm-5.4", "pricing": {{"prompt": "0.0000012", "completion": "0.000004"}}}},
+        {{"id": "anthropic/claude-sonnet-5.5", "pricing": {{"prompt": "0.000002", "completion": "0.00001"}}}},
+        {{"id": "google/gemini-3.8-flash", "pricing": {{"prompt": "0.00000075", "completion": "0.00000375"}}}},
     ]}}))
     print("200")
     sys.exit(0)
@@ -133,7 +134,7 @@ if url.endswith("/api/alpha/decisions"):
     print("200")
     sys.exit(0)
 
-if model == "anthropic/claude-sonnet-4.6":
+if model == "anthropic/claude-sonnet-5.5":
     content = json.dumps({{
         "verdict": "FAIL" if {conciseness_fail!r} else "PASS",
         "score": 5 if {conciseness_fail!r} else 9,
@@ -292,7 +293,7 @@ else:
         self.assertFalse((self.state_dir / "active.lock").exists())
 
     def test_worker_http_failure_fails_closed_as_error(self) -> None:
-        self.install_shims(fail_model="anthropic/claude-sonnet-4.6")
+        self.install_shims(fail_model="anthropic/claude-sonnet-5.5")
         out_dir = self.root / "run-worker-fail"
         res = self.run_bot([
             "review",
@@ -386,7 +387,7 @@ else:
             "name": "local-reviewer",
             "title": "Local File Skill Reviewer",
             "description": "Uses a local markdown skill file",
-            "preferred_model": "openai/gpt-5.4",
+            "preferred_model": "z-ai/glm-5.4",
             "system_prompt": "Review cleanly.",
             "skills": [{
                 "id": "dead-branch-check",
@@ -400,14 +401,14 @@ else:
             "--pr", "acme/web#42",
             "--personas-dir", str(pdir),
             "--persona", "local",
-            "--model-for", "local-reviewer=anthropic/claude-sonnet-4.6",
+            "--model-for", "local-reviewer=google/gemini-3.8-flash",
             "--output", str(out_dir),
             "--state-dir", str(self.state_dir),
             "--dry-run",
         ], api_key=None)
         self.assertEqual(res.returncode, 0, res.stderr)
         bundle = json.loads((out_dir / "workers" / "local-reviewer" / "bundle.json").read_text())
-        self.assertEqual(bundle["effective_model"], "anthropic/claude-sonnet-4.6")
+        self.assertEqual(bundle["effective_model"], "google/gemini-3.8-flash")
         self.assertEqual(bundle["skills"][0]["source_ref"], "file:checklist.md")
         self.assertIn("dead branches", bundle["skills"][0]["content"])
 

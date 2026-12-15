@@ -8,8 +8,10 @@ Instead of one monolithic prompt, `review-team-bot` snapshots a PR once and laun
 
 | Persona | Default Model | API | Attached ADRs | Focus |
 |---|---|---|---|---|
-| `correctness` | `openai/gpt-5.4` | `chat` | — | Logic bugs, unsafe casts, stale-state hazards, error handling, behavioral regressions |
-| `conciseness` | `anthropic/claude-sonnet-4.6` | `chat` | `0003`, `0004`, `0005` (`mazzdevs/mazzdevs-swe-preferences`) | Over-guarding (redundant invariants already guaranteed upstream), defensive-test bloat, query-cache patching, effect-based form syncing |
+| `correctness` | `z-ai/glm-5.4` | `chat` | — | Logic bugs, unsafe casts, stale-state hazards, error handling, behavioral regressions |
+| `conciseness` | `anthropic/claude-sonnet-5.5` | `chat` | `0003`, `0004`, `0005` (`mazzdevs/mazzdevs-swe-preferences`) | Over-guarding (redundant invariants already guaranteed upstream), defensive-test bloat, query-cache patching, effect-based form syncing |
+
+Preferred fast/value OpenRouter models for additional or overridden personas: `google/gemini-3.8-flash`, `z-ai/glm-5.4`, and `anthropic/claude-sonnet-5.5`.
 
 ## Requirements
 
@@ -47,7 +49,7 @@ export OPENROUTER_API_KEY="<your-openrouter-api-key>"
 - `--model-for <persona>=<provider/id>` — override OpenRouter model for one persona (repeatable)
 - `--local-dir <[owner/repo=]path>` — overlay uncommitted/untracked local working-tree edits on top of the PR head
 - `--context <[owner/repo::]path>` — include extra repository files in the shared evidence packet
-- `--budget-usd <usd>` — pre-flight estimated admission budget across all personas (default `0.49`, max `1.00`)
+- `--budget-usd <usd>` — pre-flight estimated admission budget across all personas (default `4.00`, max `4.00`)
 - `--timeout-seconds <sec>` — per-worker OpenRouter timeout (default `180`, range `30..=1800`)
 
 ## Writing a Persona JSON

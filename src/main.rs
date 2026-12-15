@@ -31,7 +31,7 @@ fn usage() {
           --model-for <name=id>       Override OpenRouter model for one persona (repeatable)\n  \
           --local-dir <[repo=]path>   Overlay uncommitted/untracked local working-tree edits\n  \
           --context <[repo::]path>    Additional repository file to include in the evidence packet\n  \
-          --budget-usd <usd>          Estimated admission budget (default 0.49, max 1.00)\n  \
+          --budget-usd <usd>          Estimated admission budget (default 4.00, max 4.00)\n  \
           --timeout-seconds <sec>     Per-worker OpenRouter timeout in seconds (default 180, 30..=1800)\n  \
           --state-dir <dir>           Directory for active.lock (default ~/.local/state/review-team-bot)\n  \
           --dry-run                   Resolve PR + personas + pricing and spawn dry-run workers (0 paid calls)\n"

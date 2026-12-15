@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::process::Command;
 
-pub const DEFAULT_BUDGET: f64 = 0.49;
-pub const MAX_BUDGET: f64 = 1.0;
+pub const DEFAULT_BUDGET: f64 = 4.0;
+pub const MAX_BUDGET: f64 = 4.0;
 pub const MAX_PROMPT_BYTES: usize = 180_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
