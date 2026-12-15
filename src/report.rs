@@ -1,11 +1,12 @@
 use crate::evidence::PrSnapshot;
-use crate::worker::{PersonaResult, Severity};
+use crate::manifest::{AgentApi, ManifestInfo};
+use crate::worker::{AgentResult, Severity};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TeamFinding {
-    pub persona: String,
+    pub agent: String,
     pub severity: Severity,
     pub title: String,
     pub file: String,
@@ -32,9 +33,10 @@ pub struct TeamTotals {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TeamReport {
     pub schema_version: u8,
+    pub manifest: ManifestInfo,
     pub verdict: String,
     pub prs: Vec<PrSnapshot>,
-    pub personas: Vec<PersonaResult>,
+    pub agents: Vec<AgentResult>,
     pub merged_findings: Vec<TeamFinding>,
     pub totals: TeamTotals,
     pub limitations: Vec<String>,
@@ -42,20 +44,21 @@ pub struct TeamReport {
 
 impl TeamReport {
     pub fn merge(
+        manifest: ManifestInfo,
         prs: Vec<PrSnapshot>,
-        personas: Vec<PersonaResult>,
+        agents: Vec<AgentResult>,
         limitations: Vec<String>,
         dry_run: bool,
     ) -> Self {
-        let workers_spawned = personas.len();
-        let workers_failed = personas.iter().filter(|p| p.status == "failed").count();
-        let workers_completed = personas
+        let workers_spawned = agents.len();
+        let workers_failed = agents.iter().filter(|a| a.status == "failed").count();
+        let workers_completed = agents
             .iter()
-            .filter(|p| p.status == "completed" || p.status == "dry_run")
+            .filter(|a| a.status == "completed" || a.status == "dry_run")
             .count();
-        let blocking_failures = personas
+        let blocking_failures = agents
             .iter()
-            .filter(|p| p.blocking && p.verdict == "FAIL")
+            .filter(|a| a.blocking && a.verdict == "FAIL")
             .count();
 
         let mut merged_findings = Vec::new();
@@ -65,9 +68,9 @@ impl TeamReport {
         let mut has_upstream = false;
         let mut total_tokens = 0_u64;
 
-        for p in &personas {
-            estimated_usd += p.estimated_usd;
-            if let Some(receipt) = &p.receipt {
+        for a in &agents {
+            estimated_usd += a.estimated_usd;
+            if let Some(receipt) = &a.receipt {
                 reported_cost_usd += receipt.reported_cost_usd.unwrap_or(0.0);
                 if let Some(up) = receipt.upstream_cost_usd {
                     upstream_sum += up;
@@ -75,9 +78,9 @@ impl TeamReport {
                 }
                 total_tokens = total_tokens.saturating_add(receipt.total_tokens.unwrap_or(0));
             }
-            for f in &p.findings {
+            for f in &a.findings {
                 merged_findings.push(TeamFinding {
-                    persona: p.persona.clone(),
+                    agent: a.agent.clone(),
                     severity: f.severity,
                     title: f.title.clone(),
                     file: f.file.clone(),
@@ -95,7 +98,7 @@ impl TeamReport {
                 .cmp(&b.severity.rank())
                 .then_with(|| a.file.cmp(&b.file))
                 .then_with(|| a.line.unwrap_or(0).cmp(&b.line.unwrap_or(0)))
-                .then_with(|| a.persona.cmp(&b.persona))
+                .then_with(|| a.agent.cmp(&b.agent))
                 .then_with(|| a.title.cmp(&b.title))
         });
 
@@ -124,9 +127,10 @@ impl TeamReport {
 
         Self {
             schema_version: 1,
+            manifest,
             verdict,
             prs,
-            personas,
+            agents,
             merged_findings,
             totals,
             limitations,
@@ -136,6 +140,12 @@ impl TeamReport {
     pub fn to_markdown(&self, run_dir: &Path) -> String {
         let mut md = String::new();
         md.push_str(&format!("# Review Team Report — **{}**\n\n", self.verdict));
+        md.push_str(&format!(
+            "**Manifest:** `{}` (`{}`, sha256 `{}`)\n\n",
+            self.manifest.name,
+            self.manifest.source_ref,
+            &self.manifest.sha256[..self.manifest.sha256.len().min(12)]
+        ));
 
         md.push_str("## Pull Requests\n");
         for pr in &self.prs {
@@ -150,48 +160,48 @@ impl TeamReport {
             ));
         }
 
-        md.push_str("\n## Persona Sub-Agents\n\n");
-        md.push_str("| Persona | Model | API | PID | Status | Verdict | Score | Findings | Cost (OpenRouter) | Upstream (BYOK) | Duration |\n");
+        md.push_str("\n## Review Agents\n\n");
+        md.push_str("| Agent | Model | API | PID | Status | Verdict | Score | Findings | Cost (OpenRouter) | Upstream (BYOK) | Duration |\n");
         md.push_str("|---|---|---|---|---|---|---:|---:|---:|---:|---:|\n");
-        for p in &self.personas {
-            let api = match p.api {
-                crate::persona::PersonaApi::Chat => "chat",
-                crate::persona::PersonaApi::Decisions => "decisions",
+        for a in &self.agents {
+            let api = match a.api {
+                AgentApi::Chat => "chat",
+                AgentApi::Decisions => "decisions",
             };
-            let score = p
+            let score = a
                 .score
                 .map(|s| format!("{s}/10"))
                 .unwrap_or_else(|| "—".into());
-            let cost = p
+            let cost = a
                 .receipt
                 .as_ref()
                 .and_then(|r| r.reported_cost_usd)
                 .map(|c| format!("${c:.4}"))
-                .unwrap_or_else(|| format!("est ${:.4}", p.estimated_usd));
-            let upstream = p
+                .unwrap_or_else(|| format!("est ${:.4}", a.estimated_usd));
+            let upstream = a
                 .receipt
                 .as_ref()
                 .and_then(|r| r.upstream_cost_usd)
                 .map(|c| format!("${c:.4}"))
                 .unwrap_or_else(|| "—".into());
-            let dur = p
+            let dur = a
                 .receipt
                 .as_ref()
                 .map(|r| format!("{} ms", r.duration_ms))
                 .unwrap_or_else(|| "—".into());
-            let role_tag = if p.blocking {
-                p.persona.clone()
+            let role_tag = if a.blocking {
+                a.agent.clone()
             } else {
-                format!("{} *(advisory)*", p.persona)
+                format!("{} *(advisory)*", a.agent)
             };
             md.push_str(&format!(
                 "| `{role_tag}` | `{}` | `{api}` | {} | {} | **{}** | {} | {} | {} | {} | {} |\n",
-                p.model,
-                p.worker_pid,
-                p.status,
-                p.verdict,
+                a.model,
+                a.worker_pid,
+                a.status,
+                a.verdict,
                 score,
-                p.findings.len(),
+                a.findings.len(),
                 cost,
                 upstream,
                 dur
@@ -232,7 +242,7 @@ impl TeamReport {
                     "### {}. [{}] `{}` — {}{}\n\n- **Location:** {}\n- **Evidence:** `{}`\n- **Suggestion:** {}\n\n",
                     idx + 1,
                     f.severity.label(),
-                    f.persona,
+                    f.agent,
                     f.title,
                     adr,
                     loc,
@@ -242,20 +252,20 @@ impl TeamReport {
             }
         }
 
-        md.push_str("\n## Persona Notes & ADR Assessments\n\n");
-        for p in &self.personas {
+        md.push_str("\n## Agent Notes & ADR Assessments\n\n");
+        for a in &self.agents {
             md.push_str(&format!(
                 "### `{}` — {} ({})\n\n{}\n\n",
-                p.persona, p.title, p.verdict, p.summary
+                a.agent, a.title, a.verdict, a.summary
             ));
-            if let Some(err) = &p.error {
+            if let Some(err) = &a.error {
                 md.push_str(&format!("- **Error:** {err}\n\n"));
             }
-            if !p.adr_assessments.is_empty() {
-                for a in &p.adr_assessments {
+            if !a.adr_assessments.is_empty() {
+                for adr in &a.adr_assessments {
                     md.push_str(&format!(
                         "- **ADR {}:** `{}` — {}\n",
-                        a.adr_id, a.status, a.basis
+                        adr.adr_id, adr.status, adr.basis
                     ));
                 }
                 md.push('\n');
@@ -274,15 +284,22 @@ impl TeamReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::persona::PersonaApi;
     use crate::worker::Finding;
 
-    fn sample_persona(name: &str, verdict: &str, severity: Severity) -> PersonaResult {
-        PersonaResult {
-            persona: name.into(),
-            title: name.into(),
+    fn sample_manifest_info() -> ManifestInfo {
+        ManifestInfo {
+            name: "default-review-team".into(),
+            source_ref: "review-team.json".into(),
+            sha256: "a".repeat(64),
+        }
+    }
+
+    fn sample_agent(id: &str, verdict: &str, severity: Severity) -> AgentResult {
+        AgentResult {
+            agent: id.into(),
+            title: id.into(),
             blocking: true,
-            api: PersonaApi::Chat,
+            api: AgentApi::Chat,
             model: "a/b".into(),
             worker_pid: 100,
             status: "completed".into(),
@@ -292,7 +309,7 @@ mod tests {
             summary: "summary".into(),
             findings: vec![Finding {
                 severity,
-                title: format!("{name} issue"),
+                title: format!("{id} issue"),
                 file: "src/a.ts".into(),
                 line: Some(10),
                 adr_id: Some("0005".into()),
@@ -309,21 +326,33 @@ mod tests {
 
     #[test]
     fn deterministic_merge_orders_severity_and_fails_on_blocking_fail() {
-        let p1 = sample_persona("correctness", "PASS", Severity::Low);
-        let p2 = sample_persona("conciseness", "FAIL", Severity::High);
-        let report = TeamReport::merge(Vec::new(), vec![p1, p2], Vec::new(), false);
+        let a1 = sample_agent("correctness", "PASS", Severity::Low);
+        let a2 = sample_agent("conciseness", "FAIL", Severity::High);
+        let report = TeamReport::merge(
+            sample_manifest_info(),
+            Vec::new(),
+            vec![a1, a2],
+            Vec::new(),
+            false,
+        );
         assert_eq!(report.verdict, "FAIL");
         assert_eq!(report.merged_findings.len(), 2);
-        assert_eq!(report.merged_findings[0].persona, "conciseness");
+        assert_eq!(report.merged_findings[0].agent, "conciseness");
         assert_eq!(report.merged_findings[0].severity, Severity::High);
     }
 
     #[test]
     fn worker_failure_always_produces_error_verdict() {
-        let mut p = sample_persona("correctness", "ERROR", Severity::Info);
-        p.status = "failed".into();
-        p.findings.clear();
-        let report = TeamReport::merge(Vec::new(), vec![p], Vec::new(), false);
+        let mut a = sample_agent("correctness", "ERROR", Severity::Info);
+        a.status = "failed".into();
+        a.findings.clear();
+        let report = TeamReport::merge(
+            sample_manifest_info(),
+            Vec::new(),
+            vec![a],
+            Vec::new(),
+            false,
+        );
         assert_eq!(report.verdict, "ERROR");
         assert_eq!(report.totals.workers_failed, 1);
     }

@@ -1,7 +1,7 @@
 use crate::cost::MAX_PROMPT_BYTES;
 use crate::evidence::Evidence;
+use crate::manifest::{AgentApi, AgentBundle};
 use crate::model::{ChoiceDecision, OpenRouterClient, Receipt, ScoreDecision};
-use crate::persona::{PersonaApi, PersonaBundle};
 use crate::{read_bounded, save_json, Result, MAX_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -58,11 +58,11 @@ pub struct AdrAssessment {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PersonaResult {
-    pub persona: String,
+pub struct AgentResult {
+    pub agent: String,
     pub title: String,
     pub blocking: bool,
-    pub api: PersonaApi,
+    pub api: AgentApi,
     pub model: String,
     pub worker_pid: u32,
     pub status: String,
@@ -87,17 +87,17 @@ struct ChatReviewPayload {
     adr_assessments: Vec<AdrAssessment>,
 }
 
-pub fn build_chat_prompts(bundle: &PersonaBundle, evidence: &Evidence) -> Result<(String, String)> {
+pub fn build_chat_prompts(bundle: &AgentBundle, evidence: &Evidence) -> Result<(String, String)> {
     let mut system = String::new();
-    system.push_str(&bundle.config.system_prompt);
+    system.push_str(&bundle.agent.system_prompt);
     system.push_str("\n\n## Role\n");
     system.push_str(&format!(
-        "- Persona: {} ({})\n- Pass score threshold: {}/10\n",
-        bundle.config.name, bundle.config.title, bundle.config.pass_score
+        "- Agent: {} ({})\n- Pass score threshold: {}/10\n",
+        bundle.agent.id, bundle.agent.title, bundle.agent.pass_score
     ));
-    if !bundle.config.focus.is_empty() {
+    if !bundle.agent.focus.is_empty() {
         system.push_str("\n## Focus Areas\n");
-        for item in &bundle.config.focus {
+        for item in &bundle.agent.focus {
             system.push_str(&format!("- {item}\n"));
         }
     }
@@ -125,7 +125,7 @@ pub fn build_chat_prompts(bundle: &PersonaBundle, evidence: &Evidence) -> Result
         - Ground every finding in exact file paths and short verbatim excerpts from the evidence packet.\n\
         - Set verdict to \"FAIL\" if score < pass_score or if any critical/high finding violates a required invariant or ADR; otherwise \"PASS\".\n\
         - For every attached ADR, include an entry in adr_assessments with status \"PASS\", \"FAIL\", or \"NOT_APPLICABLE\". If no ADRs are attached, return an empty adr_assessments array.\n\
-        - If the diff is clean under your persona's scope, return findings: [] and verdict: \"PASS\".\n",
+        - If the diff is clean under your agent's scope, return findings: [] and verdict: \"PASS\".\n",
     );
 
     let max_user_bytes = MAX_PROMPT_BYTES
@@ -133,8 +133,8 @@ pub fn build_chat_prompts(bundle: &PersonaBundle, evidence: &Evidence) -> Result
         .saturating_sub(1024);
     if max_user_bytes < 4096 {
         return Err(format!(
-            "persona '{}' system prompt ({} bytes) leaves insufficient space for PR evidence",
-            bundle.config.name,
+            "agent '{}' system prompt ({} bytes) leaves insufficient space for PR evidence",
+            bundle.agent.id,
             system.len()
         ));
     }
@@ -143,12 +143,12 @@ pub fn build_chat_prompts(bundle: &PersonaBundle, evidence: &Evidence) -> Result
 }
 
 pub fn build_decisions_payload(
-    bundle: &PersonaBundle,
+    bundle: &AgentBundle,
     evidence: &Evidence,
 ) -> Result<(Value, Value)> {
     let (system, packet) = build_chat_prompts(bundle, evidence)?;
     let state = json!({
-        "persona": bundle.config.name,
+        "agent": bundle.agent.id,
         "instructions": system,
         "evidence": packet
     });
@@ -158,8 +158,8 @@ pub fn build_decisions_payload(
         json!({
             "type": "choice",
             "prompt": format!(
-                "As the '{}' review persona, does this PR pass (score >= {}/10 with no blocking violations) or fail?",
-                bundle.config.name, bundle.config.pass_score
+                "As the '{}' review agent, does this PR pass (score >= {}/10 with no blocking violations) or fail?",
+                bundle.agent.id, bundle.agent.pass_score
             ),
             "choices": ["pass", "fail"]
         }),
@@ -169,8 +169,8 @@ pub fn build_decisions_payload(
         json!({
             "type": "score",
             "prompt": format!(
-                "Rate this PR from 0 to 10 strictly from the '{}' persona's perspective.",
-                bundle.config.name
+                "Rate this PR from 0 to 10 strictly from the '{}' agent's perspective.",
+                bundle.agent.id
             ),
             "min": 0,
             "max": 10
@@ -236,13 +236,13 @@ fn review_schema() -> Value {
 }
 
 pub fn run_worker(bundle_path: &Path, evidence_path: &Path, out_dir: &Path) -> Result<()> {
-    let bundle: PersonaBundle = serde_json::from_str(&read_bounded(bundle_path, MAX_BYTES)?)
-        .map_err(|_| "invalid worker persona bundle JSON")?;
+    let bundle: AgentBundle = serde_json::from_str(&read_bounded(bundle_path, MAX_BYTES)?)
+        .map_err(|_| "invalid worker agent bundle JSON")?;
     let evidence: Evidence = serde_json::from_str(&read_bounded(evidence_path, MAX_BYTES)?)
         .map_err(|_| "invalid worker evidence JSON")?;
     let pid = std::process::id();
 
-    let outcome = execute_persona(&bundle, &evidence, out_dir, pid);
+    let outcome = execute_agent(&bundle, &evidence, out_dir, pid);
     match outcome {
         Ok(result) => {
             save_json(&out_dir.join("result.json"), &result)?;
@@ -252,17 +252,17 @@ pub fn run_worker(bundle_path: &Path, evidence_path: &Path, out_dir: &Path) -> R
             let receipt = read_bounded(&out_dir.join("receipt.json"), 64 * 1024)
                 .ok()
                 .and_then(|raw| serde_json::from_str::<Receipt>(&raw).ok());
-            let failed = PersonaResult {
-                persona: bundle.config.name.clone(),
-                title: bundle.config.title.clone(),
-                blocking: bundle.config.blocking,
-                api: bundle.config.api,
+            let failed = AgentResult {
+                agent: bundle.agent.id.clone(),
+                title: bundle.agent.title.clone(),
+                blocking: bundle.agent.blocking,
+                api: bundle.agent.api,
                 model: bundle.effective_model.clone(),
                 worker_pid: pid,
                 status: "failed".into(),
                 verdict: "ERROR".into(),
                 score: None,
-                pass_score: bundle.config.pass_score,
+                pass_score: bundle.agent.pass_score,
                 summary: format!("Worker failed: {err}"),
                 findings: Vec::new(),
                 adr_assessments: Vec::new(),
@@ -277,28 +277,28 @@ pub fn run_worker(bundle_path: &Path, evidence_path: &Path, out_dir: &Path) -> R
     }
 }
 
-fn execute_persona(
-    bundle: &PersonaBundle,
+fn execute_agent(
+    bundle: &AgentBundle,
     evidence: &Evidence,
     out_dir: &Path,
     pid: u32,
-) -> Result<PersonaResult> {
-    match bundle.config.api {
-        PersonaApi::Chat => {
+) -> Result<AgentResult> {
+    match bundle.agent.api {
+        AgentApi::Chat => {
             let (system, user) = build_chat_prompts(bundle, evidence)?;
             let prompt_bytes = system.len() + user.len();
             if bundle.dry_run {
-                return Ok(PersonaResult {
-                    persona: bundle.config.name.clone(),
-                    title: bundle.config.title.clone(),
-                    blocking: bundle.config.blocking,
-                    api: bundle.config.api,
+                return Ok(AgentResult {
+                    agent: bundle.agent.id.clone(),
+                    title: bundle.agent.title.clone(),
+                    blocking: bundle.agent.blocking,
+                    api: bundle.agent.api,
                     model: bundle.effective_model.clone(),
                     worker_pid: pid,
                     status: "dry_run".into(),
                     verdict: "DRY_RUN".into(),
                     score: None,
-                    pass_score: bundle.config.pass_score,
+                    pass_score: bundle.agent.pass_score,
                     summary: format!(
                         "Dry-run validated ({prompt_bytes} prompt bytes, {} skills, {} ADRs, est. ${:.4}).",
                         bundle.skills.len(),
@@ -319,13 +319,13 @@ fn execute_persona(
                 &bundle.effective_model,
                 &system,
                 &user,
-                bundle.config.max_output_tokens,
-                bundle.config.reasoning_effort.as_deref(),
+                bundle.agent.max_output_tokens,
+                bundle.agent.reasoning_effort.as_deref(),
                 review_schema(),
             )?;
             let parsed: ChatReviewPayload = parse_json_content(&reply.content)?;
             let mut verdict = parsed.verdict;
-            if parsed.score < bundle.config.pass_score
+            if parsed.score < bundle.agent.pass_score
                 || parsed.adr_assessments.iter().any(|a| a.status == "FAIL")
             {
                 verdict = "FAIL".into();
@@ -333,17 +333,17 @@ fn execute_persona(
             if !["PASS", "FAIL"].contains(&verdict.as_str()) || parsed.score > 10 {
                 return Err("model returned invalid verdict or out-of-range score".into());
             }
-            Ok(PersonaResult {
-                persona: bundle.config.name.clone(),
-                title: bundle.config.title.clone(),
-                blocking: bundle.config.blocking,
-                api: bundle.config.api,
+            Ok(AgentResult {
+                agent: bundle.agent.id.clone(),
+                title: bundle.agent.title.clone(),
+                blocking: bundle.agent.blocking,
+                api: bundle.agent.api,
                 model: bundle.effective_model.clone(),
                 worker_pid: pid,
                 status: "completed".into(),
                 verdict,
                 score: Some(parsed.score),
-                pass_score: bundle.config.pass_score,
+                pass_score: bundle.agent.pass_score,
                 summary: parsed.summary,
                 findings: parsed.findings,
                 adr_assessments: parsed.adr_assessments,
@@ -353,7 +353,7 @@ fn execute_persona(
                 error: None,
             })
         }
-        PersonaApi::Decisions => {
+        AgentApi::Decisions => {
             let (state, questions) = build_decisions_payload(bundle, evidence)?;
             let prompt_bytes = serde_json::to_string(&state)
                 .map_err(|_| "cannot measure decisions state")?
@@ -362,17 +362,17 @@ fn execute_persona(
                     .map_err(|_| "cannot measure decisions questions")?
                     .len();
             if bundle.dry_run {
-                return Ok(PersonaResult {
-                    persona: bundle.config.name.clone(),
-                    title: bundle.config.title.clone(),
-                    blocking: bundle.config.blocking,
-                    api: bundle.config.api,
+                return Ok(AgentResult {
+                    agent: bundle.agent.id.clone(),
+                    title: bundle.agent.title.clone(),
+                    blocking: bundle.agent.blocking,
+                    api: bundle.agent.api,
                     model: bundle.effective_model.clone(),
                     worker_pid: pid,
                     status: "dry_run".into(),
                     verdict: "DRY_RUN".into(),
                     score: None,
-                    pass_score: bundle.config.pass_score,
+                    pass_score: bundle.agent.pass_score,
                     summary: format!(
                         "Dry-run validated Decisions payload ({prompt_bytes} bytes, {} ADRs, est. ${:.4}).",
                         bundle.adrs.len(),
@@ -429,19 +429,19 @@ fn execute_persona(
                 });
             }
             let passed = verdict_choice.choice == "pass"
-                && score.rounded >= bundle.config.pass_score
+                && score.rounded >= bundle.agent.pass_score
                 && !any_adr_fail;
-            Ok(PersonaResult {
-                persona: bundle.config.name.clone(),
-                title: bundle.config.title.clone(),
-                blocking: bundle.config.blocking,
-                api: bundle.config.api,
+            Ok(AgentResult {
+                agent: bundle.agent.id.clone(),
+                title: bundle.agent.title.clone(),
+                blocking: bundle.agent.blocking,
+                api: bundle.agent.api,
                 model: bundle.effective_model.clone(),
                 worker_pid: pid,
                 status: "completed".into(),
                 verdict: if passed { "PASS" } else { "FAIL" }.into(),
                 score: Some(score.rounded),
-                pass_score: bundle.config.pass_score,
+                pass_score: bundle.agent.pass_score,
                 summary: format!(
                     "Decisions API verdict: {}; score {:.2}/10 (rounded {}/10).",
                     verdict_choice.format_summary(),
