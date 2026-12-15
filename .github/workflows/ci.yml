@@ -1,0 +1,30 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustup toolchain install 1.89.0 --profile minimal --component rustfmt --component clippy
+      - name: Format
+        run: cargo +1.89.0 fmt -- --check
+      - name: Rust tests
+        run: cargo +1.89.0 test --locked
+      - name: CLI integration tests
+        run: |
+          cargo +1.89.0 build --locked
+          python3 -m unittest discover -s tests -v
+      - name: Clippy
+        run: cargo +1.89.0 clippy --locked --all-targets -- -D warnings
+      - name: Release build
+        run: cargo +1.89.0 build --release --locked
