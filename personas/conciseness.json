@@ -4,7 +4,7 @@
   "title": "Conciseness & Over-Guarding Reviewer",
   "description": "Flags over-guarding, redundant client invariants already guaranteed upstream, query-cache patching workarounds, and effect-based form re-sync bloat using ADRs 0003, 0004, and 0005.",
   "api": "chat",
-  "preferred_model": "anthropic/claude-sonnet-4.6",
+  "preferred_model": "anthropic/claude-sonnet-5.5",
   "reasoning_effort": "low",
   "max_output_tokens": 4000,
   "pass_score": 8,

@@ -4,7 +4,7 @@
   "title": "Correctness & Edge-Case Reviewer",
   "description": "Finds logic bugs, unsafe casts, stale-state hazards, error-handling gaps, and untested edge cases grounded in the diff and pinned source files.",
   "api": "chat",
-  "preferred_model": "openai/gpt-5.4",
+  "preferred_model": "z-ai/glm-5.4",
   "reasoning_effort": "low",
   "max_output_tokens": 4000,
   "pass_score": 8,
