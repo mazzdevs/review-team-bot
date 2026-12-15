@@ -4,6 +4,8 @@ Parallel multi-agent PR review CLI in Rust (`serde` + `serde_json` only), driven
 
 Instead of asking one prompt to do everything, `review-team-bot` reads one self-contained manifest defining the team's `agents[]` array, snapshots the PR evidence once, spawns **one independent OS Rust worker process per agent in parallel**, and deterministically merges all findings, ADR assessments, and OpenRouter/BYOK receipts into a unified `team-report.md` and `team-report.json`.
 
+- **Visual Plain-English Guide (VAPE Page):** https://vape-pages.dutchie.dev/review-team-bot-guide/
+
 ## Manifest Standard (`schema_version: 1`)
 
 - Formal specification: [`spec/manifest-v1.md`](spec/manifest-v1.md)
