@@ -20,6 +20,8 @@ pub struct TeamFinding {
 pub struct TeamTotals {
     pub workers_spawned: usize,
     pub workers_completed: usize,
+    #[serde(default)]
+    pub workers_skipped: usize,
     pub workers_failed: usize,
     pub blocking_failures: usize,
     pub total_findings: usize,
@@ -52,6 +54,7 @@ impl TeamReport {
     ) -> Self {
         let workers_spawned = agents.len();
         let workers_failed = agents.iter().filter(|a| a.status == "failed").count();
+        let workers_skipped = agents.iter().filter(|a| a.status == "skipped").count();
         let workers_completed = agents
             .iter()
             .filter(|a| a.status == "completed" || a.status == "dry_run")
@@ -70,7 +73,11 @@ impl TeamReport {
 
         for a in &agents {
             estimated_usd += a.estimated_usd;
-            if let Some(receipt) = &a.receipt {
+            let receipts = [
+                a.gate.as_ref().and_then(|g| g.receipt.as_ref()),
+                a.receipt.as_ref(),
+            ];
+            for receipt in receipts.into_iter().flatten() {
                 reported_cost_usd += receipt.reported_cost_usd.unwrap_or(0.0);
                 if let Some(up) = receipt.upstream_cost_usd {
                     upstream_sum += up;
@@ -116,6 +123,7 @@ impl TeamReport {
         let totals = TeamTotals {
             workers_spawned,
             workers_completed,
+            workers_skipped,
             workers_failed,
             blocking_failures,
             total_findings: merged_findings.len(),
@@ -172,23 +180,31 @@ impl TeamReport {
                 .score
                 .map(|s| format!("{s}/10"))
                 .unwrap_or_else(|| "—".into());
-            let cost = a
-                .receipt
-                .as_ref()
-                .and_then(|r| r.reported_cost_usd)
-                .map(|c| format!("${c:.4}"))
-                .unwrap_or_else(|| format!("est ${:.4}", a.estimated_usd));
-            let upstream = a
-                .receipt
-                .as_ref()
-                .and_then(|r| r.upstream_cost_usd)
-                .map(|c| format!("${c:.4}"))
-                .unwrap_or_else(|| "—".into());
-            let dur = a
-                .receipt
-                .as_ref()
-                .map(|r| format!("{} ms", r.duration_ms))
-                .unwrap_or_else(|| "—".into());
+            let receipts: Vec<_> = [
+                a.gate.as_ref().and_then(|g| g.receipt.as_ref()),
+                a.receipt.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            let cost = if receipts.iter().any(|r| r.reported_cost_usd.is_some()) {
+                let sum: f64 = receipts.iter().filter_map(|r| r.reported_cost_usd).sum();
+                format!("${sum:.4}")
+            } else {
+                format!("est ${:.4}", a.estimated_usd)
+            };
+            let upstream = if receipts.iter().any(|r| r.upstream_cost_usd.is_some()) {
+                let sum: f64 = receipts.iter().filter_map(|r| r.upstream_cost_usd).sum();
+                format!("${sum:.4}")
+            } else {
+                "—".into()
+            };
+            let dur = if !receipts.is_empty() {
+                let sum: u64 = receipts.iter().map(|r| r.duration_ms).sum();
+                format!("{sum} ms")
+            } else {
+                "—".into()
+            };
             let role_tag = if a.blocking {
                 a.agent.clone()
             } else {
@@ -209,9 +225,10 @@ impl TeamReport {
         }
 
         md.push_str(&format!(
-            "\n**Totals:** {} workers ({} completed, {} failed) · {} findings · OpenRouter `${:.4}`",
+            "\n**Totals:** {} workers ({} completed, {} skipped, {} failed) · {} findings · OpenRouter `${:.4}`",
             self.totals.workers_spawned,
             self.totals.workers_completed,
+            self.totals.workers_skipped,
             self.totals.workers_failed,
             self.totals.total_findings,
             self.totals.reported_cost_usd
@@ -258,6 +275,12 @@ impl TeamReport {
                 "### `{}` — {} ({})\n\n{}\n\n",
                 a.agent, a.title, a.verdict, a.summary
             ));
+            if let Some(gate) = &a.gate {
+                md.push_str(&format!(
+                    "- **Applicability gate (`{}`):** `{}` — {}\n\n",
+                    gate.model, gate.choice, gate.summary
+                ));
+            }
             if let Some(err) = &a.error {
                 md.push_str(&format!("- **Error:** {err}\n\n"));
             }
@@ -320,6 +343,7 @@ mod tests {
             prompt_bytes: 1000,
             estimated_usd: 0.01,
             receipt: None,
+            gate: None,
             error: None,
         }
     }
@@ -355,5 +379,50 @@ mod tests {
         );
         assert_eq!(report.verdict, "ERROR");
         assert_eq!(report.totals.workers_failed, 1);
+    }
+
+    #[test]
+    fn skipped_agent_does_not_fail_team_and_rolls_up_gate_cost() {
+        use crate::model::Receipt;
+        use crate::worker::GateOutcome;
+
+        let a1 = sample_agent("correctness", "PASS", Severity::Low);
+        let mut skipped = sample_agent("snowflake-quality", "NOT_APPLICABLE", Severity::Info);
+        skipped.status = "skipped".into();
+        skipped.score = None;
+        skipped.findings.clear();
+        skipped.gate = Some(GateOutcome {
+            model: "google/gemini-decision-1".into(),
+            applicable: false,
+            choice: "not_applicable".into(),
+            summary: "not_applicable (p=0.98; conf=0.96)".into(),
+            receipt: Some(Receipt {
+                api: "decisions".into(),
+                requested_model: "google/gemini-decision-1".into(),
+                returned_model: "google/gemini-decision-1".into(),
+                finish_reason: "stop".into(),
+                reported_cost_usd: Some(0.0),
+                upstream_cost_usd: Some(0.0004),
+                total_tokens: Some(900),
+                prompt_tokens: Some(890),
+                completion_tokens: Some(10),
+                reasoning_tokens: None,
+                duration_ms: 350,
+            }),
+        });
+
+        let report = TeamReport::merge(
+            sample_manifest_info(),
+            Vec::new(),
+            vec![a1, skipped],
+            Vec::new(),
+            false,
+        );
+        assert_eq!(report.verdict, "PASS");
+        assert_eq!(report.totals.workers_completed, 1);
+        assert_eq!(report.totals.workers_skipped, 1);
+        assert_eq!(report.totals.workers_failed, 0);
+        assert_eq!(report.totals.upstream_cost_usd, Some(0.0004));
+        assert_eq!(report.totals.total_tokens, 900);
     }
 }

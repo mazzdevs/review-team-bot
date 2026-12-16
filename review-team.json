@@ -2,7 +2,7 @@
   "$schema": "./schema/review-team.schema.json",
   "schema_version": 1,
   "name": "default-review-team",
-  "description": "Default parallel PR review team: correctness (GLM) + conciseness & over-guarding ADRs 0003–0005 (Sonnet).",
+  "description": "Default parallel PR review team: correctness (GLM) + conciseness & over-guarding ADRs 0003–0005 (Sonnet) + gated snowflake-quality (Gemini Flash via Gemini Decision 1).",
   "budget_usd": 4.0,
   "defaults": {
     "api": "chat",
@@ -91,6 +91,35 @@
           }
         }
       ]
+    },
+    {
+      "id": "snowflake-quality",
+      "title": "Snowflake, dbt, Dagster & Databasing Quality Reviewer",
+      "description": "Conditionally reviews Snowflake, dbt, Dagster, SQL, schema migrations, and database locking/query patterns when the google/gemini-decision-1 applicability gate determines the PR touches data or database layers.",
+      "enabled": true,
+      "model": "google/gemini-3.8-flash",
+      "applicability_gate": {
+        "model": "google/gemini-decision-1",
+        "prompt": "Determine whether ANY pull request in this set involves Snowflake, dbt models/tests/YAML, Dagster pipelines/assets, data-warehouse modeling, SQL queries, database schemas/migrations, or database locking/transactions such that a Snowflake and databasing quality review applies.",
+        "timeout_seconds": 60
+      },
+      "system_prompt": "You are the Snowflake & Databasing Quality agent on a multi-reviewer code review team. Review only the provided PR diff, pinned source files, attached ADRs, and explicit context. Evaluate Snowflake, dbt, Dagster, SQL, schema migrations, and database locking/transaction patterns for correctness, contract stability, query cost, idempotency, and policy adherence. Cite exact file paths, line numbers when visible, and short verbatim excerpts. For every attached ADR, assess PASS, FAIL, or NOT_APPLICABLE based strictly on whether the changed files touch that ADR's stack/scope; do not invent findings when the database/data changes are clean.",
+      "focus": [
+        "Snowflake & dbt contract hygiene: explicit casts on stable numeric/timestamp contract columns, table aliasing to keep SQL diffs clean and scoped, YAML document-start markers (---), avoiding warn-level dbt tests, and running cross-layer dbt tests only when inputs are current.",
+        "Query cost & warehouse safety: unpruned full-table scans on clustered/partitioned tables, accidental Cartesian/fan-out joins, SELECT * in stable contract views, non-idempotent incremental/MERGE predicates, and unguarded backfill hazards.",
+        "Dagster & pipeline integrity: asset dependency correctness, partition/backfill safety, idempotent materializations, and avoiding one-off Python policy scripts where native dbt/SQL tests or tooling belong.",
+        "Database correctness & locking: avoiding brittle database locking anti-patterns (such as sp_getapplock or long-held table locks), unsafe migration locks/downtime, transaction boundary bugs, and explicit documentation whenever database/distributed locks are modified."
+      ],
+      "skills": [
+        {
+          "id": "snowflake-databasing-quality",
+          "source": {
+            "kind": "inline",
+            "content": "Inspect every changed SQL file, dbt model/YAML/test, Dagster asset/job, migration script, or database query/locking primitive in the PR. Verify explicit types at contract boundaries, join cardinality, incremental idempotency, lock safety, and attached ADRs. Mark attached ADRs that target a different database layer as NOT_APPLICABLE rather than FAIL."
+          }
+        }
+      ],
+      "adrs": []
     }
   ]
 }
