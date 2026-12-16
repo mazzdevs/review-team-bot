@@ -154,6 +154,29 @@
           "type": "array",
           "maxItems": 32,
           "items": { "$ref": "#/$defs/adr" }
+        },
+        "applicability_gate": { "$ref": "#/$defs/applicabilityGate" }
+      }
+    },
+    "applicabilityGate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["prompt"],
+      "properties": {
+        "model": {
+          "$ref": "#/$defs/modelId",
+          "default": "google/gemini-decision-1"
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 300,
+          "default": 60
         }
       }
     }

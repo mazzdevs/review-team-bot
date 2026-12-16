@@ -4,7 +4,7 @@ use review_team_bot::manifest::{AgentApi, AgentBundle, LoadedManifest, ResolvedA
 use review_team_bot::model::{model_name, validate_api_key};
 use review_team_bot::report::TeamReport;
 use review_team_bot::worker::{
-    build_chat_prompts, build_decisions_payload, run_worker, AgentResult,
+    build_chat_prompts, build_decisions_payload, build_gate_payload, run_worker, AgentResult,
 };
 use review_team_bot::{
     ensure_private_dir, private_dir, read_bounded, save, save_json, LockFile, Result,
@@ -112,8 +112,13 @@ fn cmd_manifest(args: &[String]) -> Result<u8> {
                 selected.len()
             );
             for a in &selected {
+                let gate_str = a
+                    .applicability_gate
+                    .as_ref()
+                    .map(|g| format!(", gate={}", g.model))
+                    .unwrap_or_default();
                 println!(
-                    "  - {} (enabled={}, api={:?}, model={}, skills={}, adrs={}, blocking={}, timeout={}s)",
+                    "  - {} (enabled={}, api={:?}, model={}, skills={}, adrs={}, blocking={}, timeout={}s{})",
                     a.id,
                     a.enabled,
                     a.api,
@@ -121,7 +126,8 @@ fn cmd_manifest(args: &[String]) -> Result<u8> {
                     a.skills.len(),
                     a.adrs.len(),
                     a.blocking,
-                    a.timeout_seconds
+                    a.timeout_seconds,
+                    gate_str
                 );
             }
             Ok(0)
@@ -309,11 +315,33 @@ fn run_team_review(
             effective_model: effective_model.clone(),
             skills,
             adrs,
+            gate_estimated_usd: 0.0,
             estimated_usd: 0.0,
             budget_usd,
             timeout_seconds: effective_timeout,
             dry_run,
         };
+
+        if let Some(gate) = &agent.applicability_gate {
+            if decisions_catalog.is_none() {
+                decisions_catalog = Some(cost::decisions_catalog()?);
+            }
+            let price = Price::from_catalog(
+                decisions_catalog
+                    .as_ref()
+                    .ok_or("missing decisions catalog")?,
+                &gate.model,
+            )?;
+            let (state, questions) = build_gate_payload(agent, gate, &evidence)?;
+            let bytes = serde_json::to_string(&serde_json::json!({
+                "model": gate.model,
+                "state": state,
+                "questions": questions
+            }))
+            .map_err(|_| "cannot serialize gate decisions estimate payload")?
+            .len();
+            bundle.gate_estimated_usd = price.estimate_bytes(bytes, 64)?.estimated_usd;
+        }
 
         let estimate = match agent.api {
             AgentApi::Chat => {
@@ -349,8 +377,8 @@ fn run_team_review(
             }
         };
 
-        bundle.estimated_usd = estimate.estimated_usd;
-        total_estimated_usd += estimate.estimated_usd;
+        bundle.estimated_usd = bundle.gate_estimated_usd + estimate.estimated_usd;
+        total_estimated_usd += bundle.estimated_usd;
         bundles.push(bundle);
     }
 
@@ -373,7 +401,16 @@ fn run_team_review(
         let bundle_path = worker_dir.join("bundle.json");
         save_json(&bundle_path, &bundle)?;
 
-        let worker_deadline = bundle.timeout_seconds.saturating_add(20);
+        let gate_extra = bundle
+            .agent
+            .applicability_gate
+            .as_ref()
+            .map(|g| g.timeout_seconds)
+            .unwrap_or(0);
+        let worker_deadline = bundle
+            .timeout_seconds
+            .saturating_add(gate_extra)
+            .saturating_add(20);
         let mut cmd = Command::new("timeout");
         cmd.args(["--kill-after=10s", &format!("{worker_deadline}s")])
             .arg(&exe)
@@ -443,6 +480,7 @@ fn run_team_review(
                     prompt_bytes: 0,
                     estimated_usd: worker.bundle.estimated_usd,
                     receipt: None,
+                    gate: None,
                     error: Some(if stderr_snippet.is_empty() {
                         format!("worker process exited with {}", out.status)
                     } else {
@@ -468,6 +506,7 @@ fn run_team_review(
                     prompt_bytes: 0,
                     estimated_usd: worker.bundle.estimated_usd,
                     receipt: None,
+                    gate: None,
                     error: Some(err.to_string()),
                 });
             }

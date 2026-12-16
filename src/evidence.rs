@@ -587,6 +587,95 @@ impl Evidence {
         }
         Ok(out)
     }
+
+    /// Renders a compact, deterministic PR summary (metadata, every changed file path,
+    /// bounded PR descriptions, and a bounded diff excerpt) for lightweight applicability gates.
+    pub fn render_gate_summary(&self, max_bytes: usize) -> String {
+        let mut out = String::from("# Pull Request Applicability Summary\n\n## Pull Requests\n");
+        for pr in &self.prs {
+            out.push_str(&format!(
+                "- {}#{} \"{}\" ({} files, {} changed lines)\n",
+                pr.reference.repo,
+                pr.reference.number,
+                pr.title,
+                pr.changed_files,
+                pr.changed_lines
+            ));
+        }
+
+        let mut seen = HashSet::new();
+        let mut changed_files = Vec::new();
+        for src in &self.sources {
+            if src.kind == "diff" {
+                for line in src.content.lines() {
+                    if let Some(rest) = line.strip_prefix("diff --git a/") {
+                        if let Some((_, b_path)) = rest.split_once(" b/") {
+                            let entry = format!("{} :: {b_path}", src.repo);
+                            if seen.insert(entry.clone()) {
+                                changed_files.push(entry);
+                            }
+                        }
+                    }
+                }
+            } else if matches!(src.kind.as_str(), "head_source" | "context_source") {
+                let entry = format!("{} :: {}", src.repo, src.path);
+                if seen.insert(entry.clone()) {
+                    changed_files.push(entry);
+                }
+            }
+        }
+        if !changed_files.is_empty() {
+            out.push_str("\n## Changed Files\n");
+            for entry in changed_files {
+                let line = format!("- {entry}\n");
+                if out.len() + line.len() <= max_bytes {
+                    out.push_str(&line);
+                }
+            }
+        }
+
+        for src in self.sources.iter().filter(|s| s.kind == "author_claim") {
+            let trimmed = src.content.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let excerpt = truncate_utf8(trimmed, 4096);
+            let block = format!("\n## PR Description ({})\n{}\n", src.repo, excerpt);
+            if out.len() + block.len() <= max_bytes {
+                out.push_str(&block);
+            }
+        }
+
+        for src in self.sources.iter().filter(|s| s.kind == "diff") {
+            let header = format!("\n## Diff Excerpt ({})\n```\n", src.repo);
+            let footer = "\n```\n";
+            if out.len() + header.len() + footer.len() + 64 >= max_bytes {
+                break;
+            }
+            let remaining = max_bytes - out.len() - header.len() - footer.len();
+            let excerpt = truncate_utf8(&src.content, remaining);
+            out.push_str(&header);
+            out.push_str(&excerpt);
+            out.push_str(footer);
+        }
+
+        out
+    }
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let marker = "\n... [truncated]";
+    if max_bytes <= marker.len() {
+        return String::new();
+    }
+    let mut end = max_bytes - marker.len();
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{}", &text[..end], marker)
 }
 
 #[cfg(test)]

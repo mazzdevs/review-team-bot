@@ -60,6 +60,16 @@ Every field in `defaults` is optional:
 | `focus` | `array<string>` | No | `[]` | Up to `24` focus bullets rendered into the worker prompt. |
 | `skills` | `array<Skill>` | No | `[]` | Up to `16` skills with unique `id` per agent (`{ "id", "source" }`). |
 | `adrs` | `array<Adr>` | No | `[]` | Up to `32` ADRs with unique `id` per agent (`{ "id", "title", "source", "strip_examples"? }`). |
+| `applicability_gate` | `object` | No | — | Optional pre-review OpenRouter Decisions API gate (`{ "model"?, "prompt", "timeout_seconds"? }`). Defaults: `model: "google/gemini-decision-1"`, `timeout_seconds: 60` (`30..=300`). |
+
+### Conditional Execution via `applicability_gate`
+
+When an agent defines `applicability_gate`, its worker process first calls OpenRouter's Decisions API (`POST /api/alpha/decisions`) with a compact PR summary (PR titles, every changed file path, bounded PR descriptions, and bounded diff excerpts up to 32 KiB) asking a two-choice question: `["applicable", "not_applicable"]`.
+
+- **`applicable`:** the worker immediately proceeds to the agent's main review (`chat` or `decisions`), recording both the gate receipt (`workers/<id>/gate/receipt.json`) and the main review receipt.
+- **`not_applicable`:** the worker skips the main review model completely, exiting cleanly with `status: "skipped"` and `verdict: "NOT_APPLICABLE"`. Skipped agents never fail the team verdict, and their tiny gate cost still rolls up into `team-report.{json,md}` totals.
+- **Refusal or HTTP error:** fails closed (`status: "failed"`, `verdict: "ERROR"`, exit `2`).
+- **Pre-flight admission:** conservative budget admission counts **both** the gate estimate and the worst-case main review estimate before spawning workers. `--model` / `--model-for` override the agent's review model, not the Decisions gate model.
 
 ## 5. Content Sources (`skills[].source` and `adrs[].source`)
 

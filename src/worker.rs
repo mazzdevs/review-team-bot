@@ -1,11 +1,13 @@
 use crate::cost::MAX_PROMPT_BYTES;
 use crate::evidence::Evidence;
-use crate::manifest::{AgentApi, AgentBundle};
+use crate::manifest::{AgentApi, AgentBundle, ApplicabilityGateSpec, ResolvedAgent};
 use crate::model::{ChoiceDecision, OpenRouterClient, Receipt, ScoreDecision};
-use crate::{read_bounded, save_json, Result, MAX_BYTES};
+use crate::{ensure_private_dir, read_bounded, save_json, Result, MAX_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
+
+pub const GATE_SUMMARY_MAX_BYTES: usize = 32_768;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -58,6 +60,16 @@ pub struct AdrAssessment {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GateOutcome {
+    pub model: String,
+    pub applicable: bool,
+    pub choice: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<Receipt>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentResult {
     pub agent: String,
     pub title: String,
@@ -75,6 +87,8 @@ pub struct AgentResult {
     pub prompt_bytes: usize,
     pub estimated_usd: f64,
     pub receipt: Option<Receipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<GateOutcome>,
     pub error: Option<String>,
 }
 
@@ -142,6 +156,53 @@ pub fn build_chat_prompts(bundle: &AgentBundle, evidence: &Evidence) -> Result<(
     Ok((system, user))
 }
 
+pub fn build_gate_payload(
+    agent: &ResolvedAgent,
+    gate: &ApplicabilityGateSpec,
+    evidence: &Evidence,
+) -> Result<(Value, Value)> {
+    let summary = evidence.render_gate_summary(GATE_SUMMARY_MAX_BYTES);
+    let state = json!({
+        "agent": agent.id,
+        "agent_title": agent.title,
+        "agent_description": agent.description,
+        "criteria": gate.prompt,
+        "pr_summary": summary
+    });
+    let questions = json!({
+        "applicable": {
+            "type": "choice",
+            "instructions": format!(
+                "{} Evaluate strictly from the PR titles, changed file paths, PR descriptions, and diff excerpts in pr_summary.",
+                gate.prompt
+            ),
+            "criteria": {
+                "applicable": "At least one pull request in pr_summary matches the applicability criteria and should be reviewed by this agent.",
+                "not_applicable": "None of the pull requests in pr_summary match the applicability criteria; this agent should be skipped."
+            }
+        }
+    });
+    Ok((state, questions))
+}
+
+fn score_scale(pass_score: u8) -> Vec<String> {
+    vec![
+        "0: completely fails or contradicts critical requirements".into(),
+        "1: severe violations across almost all requirements".into(),
+        "2: major required criteria missing or contradicted".into(),
+        "3: multiple important requirements unmet".into(),
+        "4: partial attempt with key requirements missing".into(),
+        "5: half-complete compliance with material gaps".into(),
+        "6: most requirements attempted but at least one key check is flawed or incomplete".into(),
+        "7: close to passing but falls short of full compliance".into(),
+        format!(
+            "8: passes cleanly with minor non-blocking rough edges (threshold {pass_score}/10)"
+        ),
+        "9: strong pass, all applicable requirements clearly met in supplied source".into(),
+        "10: exemplary pass, thorough and unambiguous compliance across every requirement".into(),
+    ]
+}
+
 pub fn build_decisions_payload(
     bundle: &AgentBundle,
     evidence: &Evidence,
@@ -157,23 +218,25 @@ pub fn build_decisions_payload(
         "verdict".into(),
         json!({
             "type": "choice",
-            "prompt": format!(
-                "As the '{}' review agent, does this PR pass (score >= {}/10 with no blocking violations) or fail?",
+            "instructions": format!(
+                "As the '{}' review agent, evaluate whether this PR passes (score >= {}/10 with no blocking violations) or fails based strictly on supplied source evidence.",
                 bundle.agent.id, bundle.agent.pass_score
             ),
-            "choices": ["pass", "fail"]
+            "criteria": {
+                "pass": "All applicable checks and ADRs pass with no blocking violations.",
+                "fail": "One or more blocking bugs, invariant violations, or ADR failures exist in supplied source."
+            }
         }),
     );
     questions.insert(
         "score".into(),
         json!({
             "type": "score",
-            "prompt": format!(
-                "Rate this PR from 0 to 10 strictly from the '{}' agent's perspective.",
-                bundle.agent.id
+            "instructions": format!(
+                "Rate this PR from 0 to 10 strictly from the '{}' agent's perspective (pass threshold {}/10).",
+                bundle.agent.id, bundle.agent.pass_score
             ),
-            "min": 0,
-            "max": 10
+            "criteria": score_scale(bundle.agent.pass_score)
         }),
     );
     for adr in &bundle.adrs {
@@ -181,11 +244,15 @@ pub fn build_decisions_payload(
             format!("adr_{}", adr.id),
             json!({
                 "type": "choice",
-                "prompt": format!(
-                    "Evaluate ADR {} ({}): does this PR pass, fail, or is the ADR not_applicable?",
+                "instructions": format!(
+                    "Evaluate ADR {} ({}) strictly against the supplied diff and source files.",
                     adr.id, adr.title
                 ),
-                "choices": ["pass", "fail", "not_applicable"]
+                "criteria": {
+                    "pass": "ADR applies and supplied evidence satisfies its requirements.",
+                    "fail": "ADR applies and supplied evidence violates its requirements.",
+                    "not_applicable": "ADR does not apply to the changed files or behavior in this PR."
+                }
             }),
         );
     }
@@ -252,6 +319,27 @@ pub fn run_worker(bundle_path: &Path, evidence_path: &Path, out_dir: &Path) -> R
             let receipt = read_bounded(&out_dir.join("receipt.json"), 64 * 1024)
                 .ok()
                 .and_then(|raw| serde_json::from_str::<Receipt>(&raw).ok());
+            let gate = read_bounded(&out_dir.join("gate/outcome.json"), 64 * 1024)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<GateOutcome>(&raw).ok())
+                .or_else(|| {
+                    let gate_receipt = read_bounded(&out_dir.join("gate/receipt.json"), 64 * 1024)
+                        .ok()
+                        .and_then(|raw| serde_json::from_str::<Receipt>(&raw).ok())?;
+                    let model = bundle
+                        .agent
+                        .applicability_gate
+                        .as_ref()
+                        .map(|g| g.model.clone())
+                        .unwrap_or_else(|| gate_receipt.requested_model.clone());
+                    Some(GateOutcome {
+                        model,
+                        applicable: false,
+                        choice: "error".into(),
+                        summary: format!("Gate failed: {err}"),
+                        receipt: Some(gate_receipt),
+                    })
+                });
             let failed = AgentResult {
                 agent: bundle.agent.id.clone(),
                 title: bundle.agent.title.clone(),
@@ -269,6 +357,7 @@ pub fn run_worker(bundle_path: &Path, evidence_path: &Path, out_dir: &Path) -> R
                 prompt_bytes: 0,
                 estimated_usd: bundle.estimated_usd,
                 receipt,
+                gate,
                 error: Some(err.clone()),
             };
             let _ = save_json(&out_dir.join("result.json"), &failed);
@@ -277,17 +366,103 @@ pub fn run_worker(bundle_path: &Path, evidence_path: &Path, out_dir: &Path) -> R
     }
 }
 
+fn evaluate_applicability_gate(
+    bundle: &AgentBundle,
+    gate: &ApplicabilityGateSpec,
+    evidence: &Evidence,
+    out_dir: &Path,
+) -> Result<(GateOutcome, usize)> {
+    let (state, questions) = build_gate_payload(&bundle.agent, gate, evidence)?;
+    let gate_bytes = serde_json::to_string(&state)
+        .map_err(|_| "cannot measure gate decisions state")?
+        .len()
+        + serde_json::to_string(&questions)
+            .map_err(|_| "cannot measure gate decisions questions")?
+            .len();
+
+    if bundle.dry_run {
+        return Ok((
+            GateOutcome {
+                model: gate.model.clone(),
+                applicable: true,
+                choice: "dry_run".into(),
+                summary: format!(
+                    "Dry-run validated applicability gate ({gate_bytes} bytes, est. ${:.4}).",
+                    bundle.gate_estimated_usd
+                ),
+                receipt: None,
+            },
+            gate_bytes,
+        ));
+    }
+
+    let gate_dir = out_dir.join("gate");
+    ensure_private_dir(&gate_dir)?;
+    let client = OpenRouterClient::from_env(gate.timeout_seconds)?;
+    let reply = client.call_decisions(&gate_dir, &gate.model, state, questions)?;
+    let decision = ChoiceDecision::parse(
+        &reply.answers,
+        "applicable",
+        &["applicable", "not_applicable"],
+    )?;
+    let outcome = GateOutcome {
+        model: gate.model.clone(),
+        applicable: decision.choice == "applicable",
+        choice: decision.choice.clone(),
+        summary: decision.format_summary(),
+        receipt: Some(reply.receipt),
+    };
+    save_json(&gate_dir.join("outcome.json"), &outcome)?;
+    Ok((outcome, gate_bytes))
+}
+
 fn execute_agent(
     bundle: &AgentBundle,
     evidence: &Evidence,
     out_dir: &Path,
     pid: u32,
 ) -> Result<AgentResult> {
+    let gate_outcome = if let Some(gate) = &bundle.agent.applicability_gate {
+        let (outcome, gate_bytes) = evaluate_applicability_gate(bundle, gate, evidence, out_dir)?;
+        if !bundle.dry_run && !outcome.applicable {
+            return Ok(AgentResult {
+                agent: bundle.agent.id.clone(),
+                title: bundle.agent.title.clone(),
+                blocking: bundle.agent.blocking,
+                api: bundle.agent.api,
+                model: bundle.effective_model.clone(),
+                worker_pid: pid,
+                status: "skipped".into(),
+                verdict: "NOT_APPLICABLE".into(),
+                score: None,
+                pass_score: bundle.agent.pass_score,
+                summary: format!(
+                    "Skipped by applicability gate ({}): {}.",
+                    outcome.model, outcome.summary
+                ),
+                findings: Vec::new(),
+                adr_assessments: Vec::new(),
+                prompt_bytes: gate_bytes,
+                estimated_usd: bundle.estimated_usd,
+                receipt: None,
+                gate: Some(outcome),
+                error: None,
+            });
+        }
+        Some(outcome)
+    } else {
+        None
+    };
+
     match bundle.agent.api {
         AgentApi::Chat => {
             let (system, user) = build_chat_prompts(bundle, evidence)?;
             let prompt_bytes = system.len() + user.len();
             if bundle.dry_run {
+                let gate_note = gate_outcome
+                    .as_ref()
+                    .map(|g| format!("; gated by {}", g.model))
+                    .unwrap_or_default();
                 return Ok(AgentResult {
                     agent: bundle.agent.id.clone(),
                     title: bundle.agent.title.clone(),
@@ -300,7 +475,7 @@ fn execute_agent(
                     score: None,
                     pass_score: bundle.agent.pass_score,
                     summary: format!(
-                        "Dry-run validated ({prompt_bytes} prompt bytes, {} skills, {} ADRs, est. ${:.4}).",
+                        "Dry-run validated ({prompt_bytes} prompt bytes, {} skills, {} ADRs, est. ${:.4}{gate_note}).",
                         bundle.skills.len(),
                         bundle.adrs.len(),
                         bundle.estimated_usd
@@ -310,6 +485,7 @@ fn execute_agent(
                     prompt_bytes,
                     estimated_usd: bundle.estimated_usd,
                     receipt: None,
+                    gate: gate_outcome,
                     error: None,
                 });
             }
@@ -350,6 +526,7 @@ fn execute_agent(
                 prompt_bytes,
                 estimated_usd: bundle.estimated_usd,
                 receipt: Some(reply.receipt),
+                gate: gate_outcome,
                 error: None,
             })
         }
@@ -362,6 +539,10 @@ fn execute_agent(
                     .map_err(|_| "cannot measure decisions questions")?
                     .len();
             if bundle.dry_run {
+                let gate_note = gate_outcome
+                    .as_ref()
+                    .map(|g| format!("; gated by {}", g.model))
+                    .unwrap_or_default();
                 return Ok(AgentResult {
                     agent: bundle.agent.id.clone(),
                     title: bundle.agent.title.clone(),
@@ -374,7 +555,7 @@ fn execute_agent(
                     score: None,
                     pass_score: bundle.agent.pass_score,
                     summary: format!(
-                        "Dry-run validated Decisions payload ({prompt_bytes} bytes, {} ADRs, est. ${:.4}).",
+                        "Dry-run validated Decisions payload ({prompt_bytes} bytes, {} ADRs, est. ${:.4}{gate_note}).",
                         bundle.adrs.len(),
                         bundle.estimated_usd
                     ),
@@ -383,6 +564,7 @@ fn execute_agent(
                     prompt_bytes,
                     estimated_usd: bundle.estimated_usd,
                     receipt: None,
+                    gate: gate_outcome,
                     error: None,
                 });
             }
@@ -453,6 +635,7 @@ fn execute_agent(
                 prompt_bytes,
                 estimated_usd: bundle.estimated_usd,
                 receipt: Some(reply.receipt),
+                gate: gate_outcome,
                 error: None,
             })
         }

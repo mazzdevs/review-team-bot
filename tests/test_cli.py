@@ -40,6 +40,8 @@ class ReviewTeamBotCliTests(unittest.TestCase):
         conciseness_fail: bool = True,
         fail_model: str = "",
         decisions_refusal: bool = False,
+        gate_applicable: bool = False,
+        gate_refusal: bool = False,
         remote_manifest_json: str = "",
     ) -> None:
         gh_script = f"""#!/usr/bin/env python3
@@ -122,6 +124,21 @@ if {fail_model!r} and model == {fail_model!r}:
 time.sleep(0.05)
 
 if url.endswith("/api/alpha/decisions"):
+    questions = payload.get("questions", {{}})
+    if "applicable" in questions:
+        ans_app = {{"type": "refusal"}} if {gate_refusal!r} else {{
+            "type": "choice",
+            "choice": "applicable" if {gate_applicable!r} else "not_applicable",
+            "confidence": 0.94,
+            "probabilities": {{"applicable": 0.94 if {gate_applicable!r} else 0.04, "not_applicable": 0.06 if {gate_applicable!r} else 0.96}}
+        }}
+        print(json.dumps({{
+            "model": model,
+            "answers": {{"applicable": ans_app}},
+            "usage": {{"cost": 0.0, "cost_details": {{"upstream_inference_cost": 0.0005}}, "input_tokens": 600, "output_tokens": 12}}
+        }}))
+        print("200")
+        sys.exit(0)
     ans_verdict = {{"type": "refusal"}} if {decisions_refusal!r} else {{
         "type": "choice", "choice": "fail", "confidence": 0.9,
         "probabilities": {{"pass": 0.1, "fail": 0.9}}
@@ -138,7 +155,29 @@ if url.endswith("/api/alpha/decisions"):
     print("200")
     sys.exit(0)
 
-if model == "anthropic/claude-sonnet-5.5":
+if model == "google/gemini-3.8-flash":
+    content = json.dumps({{
+        "verdict": "PASS",
+        "score": 9,
+        "summary": "Snowflake/SQL review passed.",
+        "findings": [{{
+            "severity": "medium",
+            "title": "Add explicit cast on contract column",
+            "file": "models/marts/orders.sql",
+            "line": 12,
+            "adr_id": None,
+            "evidence": "select amount from raw_orders",
+            "suggestion": "Cast amount::number(18,2) at the contract boundary."
+        }}],
+        "adr_assessments": []
+    }})
+    print(json.dumps({{
+        "model": model,
+        "choices": [{{"finish_reason": "stop", "message": {{"content": content}}}}],
+        "usage": {{"cost": 0.002, "total_tokens": 1400, "prompt_tokens": 1100, "completion_tokens": 300}}
+    }}))
+    print("200")
+elif model == "anthropic/claude-sonnet-5.5":
     content = json.dumps({{
         "verdict": "FAIL" if {conciseness_fail!r} else "PASS",
         "score": 5 if {conciseness_fail!r} else 9,
@@ -218,11 +257,14 @@ else:
         self.assertIn("default-review-team", res_val.stdout)
         self.assertIn("correctness", res_val.stdout)
         self.assertIn("conciseness", res_val.stdout)
+        self.assertIn("snowflake-quality", res_val.stdout)
+        self.assertIn("gate=google/gemini-decision-1", res_val.stdout)
 
         res_list = self.run_bot(["manifest", "list", "--all"], api_key=None)
         self.assertEqual(res_list.returncode, 0, res_list.stderr)
         self.assertIn("z-ai/glm-5.4", res_list.stdout)
         self.assertIn("anthropic/claude-sonnet-5.5", res_list.stdout)
+        self.assertIn("google/gemini-3.8-flash", res_list.stdout)
 
     def test_parallel_workers_merge_provenance_and_byok_cost(self) -> None:
         out_dir = self.root / "run-parallel"
@@ -237,15 +279,24 @@ else:
         self.assertEqual(report["verdict"], "FAIL")
         self.assertEqual(report["manifest"]["name"], "default-review-team")
         self.assertEqual(len(report["manifest"]["sha256"]), 64)
-        self.assertEqual(report["totals"]["workers_spawned"], 2)
+        self.assertEqual(report["totals"]["workers_spawned"], 3)
         self.assertEqual(report["totals"]["workers_completed"], 2)
+        self.assertEqual(report["totals"]["workers_skipped"], 1)
         self.assertEqual(report["totals"]["workers_failed"], 0)
         self.assertEqual(report["totals"]["blocking_failures"], 1)
         self.assertAlmostEqual(report["totals"]["reported_cost_usd"], 0.009, places=6)
-        self.assertAlmostEqual(report["totals"]["upstream_cost_usd"], 0.014, places=6)
+        self.assertAlmostEqual(report["totals"]["upstream_cost_usd"], 0.0145, places=6)
 
         pids = [a["worker_pid"] for a in report["agents"]]
-        self.assertEqual(len(set(pids)), 2)
+        self.assertEqual(len(set(pids)), 3)
+
+        sf = next(a for a in report["agents"] if a["agent"] == "snowflake-quality")
+        self.assertEqual(sf["status"], "skipped")
+        self.assertEqual(sf["verdict"], "NOT_APPLICABLE")
+        self.assertIsNone(sf["receipt"])
+        self.assertEqual(sf["gate"]["choice"], "not_applicable")
+        self.assertFalse((out_dir / "workers" / "snowflake-quality" / "request.json").exists())
+        self.assertTrue((out_dir / "workers" / "snowflake-quality" / "gate" / "receipt.json").exists())
 
         self.assertEqual(report["merged_findings"][0]["agent"], "conciseness")
         self.assertEqual(report["merged_findings"][0]["severity"], "high")
@@ -262,8 +313,47 @@ else:
 
         md = (out_dir / "team-report.md").read_text()
         self.assertIn("**Manifest:** `default-review-team`", md)
-        self.assertIn("BYOK upstream `$0.0140`", md)
+        self.assertIn("BYOK upstream `$0.0145`", md)
         self.assertIn("ADR 0005", md)
+        self.assertIn("NOT_APPLICABLE", md)
+
+    def test_applicability_gate_triggers_review_and_refusal_fails_closed(self) -> None:
+        self.install_shims(conciseness_fail=False, gate_applicable=True)
+        out_dir = self.root / "run-gate-applicable"
+        res = self.run_bot([
+            "review",
+            "--pr", "acme/web#42",
+            "--output", str(out_dir),
+            "--state-dir", str(self.state_dir),
+        ])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        report = json.loads((out_dir / "team-report.json").read_text())
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertEqual(report["totals"]["workers_completed"], 3)
+        self.assertEqual(report["totals"]["workers_skipped"], 0)
+        sf = next(a for a in report["agents"] if a["agent"] == "snowflake-quality")
+        self.assertEqual(sf["status"], "completed")
+        self.assertEqual(sf["verdict"], "PASS")
+        self.assertTrue(sf["gate"]["applicable"])
+        self.assertIsNotNone(sf["receipt"])
+        self.assertEqual(len(sf["findings"]), 1)
+        self.assertAlmostEqual(report["totals"]["reported_cost_usd"], 0.011, places=6)
+        self.assertAlmostEqual(report["totals"]["upstream_cost_usd"], 0.0145, places=6)
+
+        # Gate refusal must fail closed as ERROR (exit 2)
+        self.install_shims(conciseness_fail=False, gate_refusal=True)
+        out_dir2 = self.root / "run-gate-refusal"
+        res2 = self.run_bot([
+            "review",
+            "--pr", "acme/web#42",
+            "--agent", "snowflake-quality",
+            "--output", str(out_dir2),
+            "--state-dir", str(self.state_dir),
+        ])
+        self.assertEqual(res2.returncode, 2)
+        report2 = json.loads((out_dir2 / "team-report.json").read_text())
+        self.assertEqual(report2["verdict"], "ERROR")
+        self.assertEqual(report2["totals"]["workers_failed"], 1)
 
     def test_all_pass_exits_zero(self) -> None:
         self.install_shims(conciseness_fail=False)
@@ -293,7 +383,7 @@ else:
         self.assertEqual(res.returncode, 0, res.stderr)
         report = json.loads((out_dir / "team-report.json").read_text())
         self.assertEqual(report["verdict"], "DRY_RUN")
-        self.assertEqual(len({a["worker_pid"] for a in report["agents"]}), 2)
+        self.assertEqual(len({a["worker_pid"] for a in report["agents"]}), 3)
         calls = self.log_file.read_text()
         self.assertNotIn("/chat/completions", calls)
         self.assertNotIn("/alpha/decisions", calls)
@@ -326,6 +416,7 @@ else:
         self.assertEqual(report["verdict"], "ERROR")
         self.assertEqual(report["totals"]["workers_failed"], 1)
         self.assertEqual(report["totals"]["workers_completed"], 1)
+        self.assertEqual(report["totals"]["workers_skipped"], 1)
 
     def test_decisions_api_manifest_and_refusal_fail_closed(self) -> None:
         custom = self.root / "decisions-team.json"

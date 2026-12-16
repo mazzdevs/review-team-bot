@@ -13,6 +13,9 @@ const DEFAULT_MAX_OUTPUT_TOKENS: usize = 4000;
 const DEFAULT_PASS_SCORE: u8 = 8;
 const DEFAULT_BLOCKING: bool = true;
 pub const DEFAULT_TIMEOUT_SECONDS: u64 = 180;
+pub const DEFAULT_GATE_MODEL: &str = "google/gemini-decision-1";
+pub const DEFAULT_GATE_TIMEOUT_SECONDS: u64 = 60;
+const MAX_GATE_PROMPT_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -78,6 +81,24 @@ fn default_enabled() -> bool {
     true
 }
 
+fn default_gate_model() -> String {
+    DEFAULT_GATE_MODEL.to_owned()
+}
+
+fn default_gate_timeout() -> u64 {
+    DEFAULT_GATE_TIMEOUT_SECONDS
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicabilityGateSpec {
+    #[serde(default = "default_gate_model")]
+    pub model: String,
+    pub prompt: String,
+    #[serde(default = "default_gate_timeout")]
+    pub timeout_seconds: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSpec {
@@ -107,6 +128,8 @@ pub struct AgentSpec {
     pub skills: Vec<SkillSpec>,
     #[serde(default)]
     pub adrs: Vec<AdrSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applicability_gate: Option<ApplicabilityGateSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +164,8 @@ pub struct ResolvedAgent {
     pub focus: Vec<String>,
     pub skills: Vec<SkillSpec>,
     pub adrs: Vec<AdrSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applicability_gate: Option<ApplicabilityGateSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +197,8 @@ pub struct AgentBundle {
     pub effective_model: String,
     pub skills: Vec<ResolvedDoc>,
     pub adrs: Vec<ResolvedDoc>,
+    #[serde(default)]
+    pub gate_estimated_usd: f64,
     pub estimated_usd: f64,
     pub budget_usd: f64,
     pub timeout_seconds: u64,
@@ -395,6 +422,26 @@ impl TeamManifest {
                 }
                 validate_source(&adr.source, allow_local_files)?;
             }
+            if let Some(gate) = &agent.applicability_gate {
+                if !model_name(&gate.model) {
+                    return Err(format!(
+                        "agent '{}' has invalid applicability_gate.model '{}'",
+                        agent.id, gate.model
+                    ));
+                }
+                if gate.prompt.trim().is_empty() || gate.prompt.len() > MAX_GATE_PROMPT_BYTES {
+                    return Err(format!(
+                        "agent '{}' applicability_gate.prompt must be non-empty and <= {MAX_GATE_PROMPT_BYTES} bytes",
+                        agent.id
+                    ));
+                }
+                if !(30..=300).contains(&gate.timeout_seconds) {
+                    return Err(format!(
+                        "agent '{}' applicability_gate.timeout_seconds must be in 30..=300",
+                        agent.id
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -441,6 +488,7 @@ impl TeamManifest {
                 focus: a.focus.clone(),
                 skills: a.skills.clone(),
                 adrs: a.adrs.clone(),
+                applicability_gate: a.applicability_gate.clone(),
             })
             .collect()
     }
@@ -648,18 +696,63 @@ mod tests {
         assert_eq!(loaded.manifest.name, "default-review-team");
         assert_eq!(loaded.manifest.effective_budget(None).unwrap(), 4.0);
         let agents = loaded.manifest.select_agents(&[]).unwrap();
-        assert_eq!(agents.len(), 2);
+        assert_eq!(agents.len(), 3);
         assert_eq!(agents[0].id, "correctness");
         assert_eq!(agents[0].model.as_deref(), Some("z-ai/glm-5.4"));
         assert_eq!(agents[0].timeout_seconds, 180);
         assert_eq!(agents[0].pass_score, 8);
         assert!(agents[0].blocking);
+        assert!(agents[0].applicability_gate.is_none());
         assert_eq!(agents[1].id, "conciseness");
         assert_eq!(
             agents[1].model.as_deref(),
             Some("anthropic/claude-sonnet-5.5")
         );
         assert_eq!(agents[1].adrs.len(), 3);
+        assert!(agents[1].applicability_gate.is_none());
+        assert_eq!(agents[2].id, "snowflake-quality");
+        assert_eq!(agents[2].model.as_deref(), Some("google/gemini-3.8-flash"));
+        let gate = agents[2].applicability_gate.as_ref().unwrap();
+        assert_eq!(gate.model, "google/gemini-decision-1");
+        assert_eq!(gate.timeout_seconds, 60);
+    }
+
+    #[test]
+    fn validates_applicability_gate_defaults_and_bounds() {
+        let valid = r#"{
+            "schema_version": 1,
+            "name": "gated-team",
+            "description": "Gated",
+            "agents": [{
+                "id": "db",
+                "title": "DB",
+                "description": "desc",
+                "model": "google/gemini-3.8-flash",
+                "system_prompt": "p",
+                "applicability_gate": { "prompt": "Does this PR touch SQL?" }
+            }]
+        }"#;
+        let m: TeamManifest = serde_json::from_str(valid).unwrap();
+        m.validate(true).unwrap();
+        let resolved = m.select_agents(&[]).unwrap();
+        let gate = resolved[0].applicability_gate.as_ref().unwrap();
+        assert_eq!(gate.model, DEFAULT_GATE_MODEL);
+        assert_eq!(gate.timeout_seconds, DEFAULT_GATE_TIMEOUT_SECONDS);
+
+        let bad_timeout = r#"{
+            "schema_version": 1,
+            "name": "bad-gate",
+            "description": "Bad",
+            "agents": [{
+                "id": "db",
+                "title": "DB",
+                "description": "desc",
+                "system_prompt": "p",
+                "applicability_gate": { "prompt": "SQL?", "timeout_seconds": 5 }
+            }]
+        }"#;
+        let m_bad: TeamManifest = serde_json::from_str(bad_timeout).unwrap();
+        assert!(m_bad.validate(true).is_err());
     }
 
     #[test]
