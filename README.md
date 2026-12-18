@@ -18,7 +18,7 @@ Instead of asking one prompt to do everything, `review-team-bot` reads one self-
 |---|---|---|---|---|---|
 | `correctness` | `z-ai/glm-5.4` | `chat` | Always runs | — | Logic bugs, unsafe casts, stale-state hazards, error handling, behavioral regressions |
 | `conciseness` | `anthropic/claude-sonnet-5.5` | `chat` | Always runs | `0003`, `0004`, `0005` (`mazzdevs/mazzdevs-swe-preferences`) | Over-guarding (redundant invariants already guaranteed upstream), defensive-test bloat, query-cache patching, effect-based form syncing |
-| `snowflake-quality` | `google/gemini-3.8-flash` | `chat` | `google/gemini-decision-1` (`decisions`) | Custom via manifest `adrs[]` | Snowflake, dbt, Dagster, SQL contract casts, query cost, schema migrations, and database locking — skipped (`NOT_APPLICABLE`) on non-data PRs |
+| `snowflake-quality` | `google/gemini-3.8-flash` | `chat` | `google/gemini-decision-1` (`decisions`) | `SF-0001` (inline: Kimball layers & Snowflake semantic views) + custom via `adrs[]` | Snowflake, dbt, Dagster, SQL contract casts, query cost, schema migrations, and database locking — skipped (`NOT_APPLICABLE`) on non-data PRs |
 
 Preferred fast/value OpenRouter models for additional or overridden agents: `google/gemini-3.8-flash`, `z-ai/glm-5.4`, and `anthropic/claude-sonnet-5.5`. Conditional agents use `applicability_gate` (`google/gemini-decision-1` by default) to avoid paying for full reviews when a PR does not touch their domain.
 

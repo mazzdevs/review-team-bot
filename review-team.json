@@ -105,6 +105,7 @@
       },
       "system_prompt": "You are the Snowflake & Databasing Quality agent on a multi-reviewer code review team. Review only the provided PR diff, pinned source files, attached ADRs, and explicit context. Evaluate Snowflake, dbt, Dagster, SQL, schema migrations, and database locking/transaction patterns for correctness, contract stability, query cost, idempotency, and policy adherence. Cite exact file paths, line numbers when visible, and short verbatim excerpts. For every attached ADR, assess PASS, FAIL, or NOT_APPLICABLE based strictly on whether the changed files touch that ADR's stack/scope; do not invent findings when the database/data changes are clean.",
       "focus": [
+        "Kimball & Snowflake semantic-view layering (ADR SF-0001): build missing dimensions/metrics natively through base -> staging -> intermediate (max int_ depth 2 with dbt unit tests) -> contract-enforced dim/fct -> semantic views, consume semantic views via SEMANTIC_VIEW(...) in reporting models instead of querying lower layers directly, and avoid cross-repo shortcuts to external warehouse models.",
         "Snowflake & dbt contract hygiene: explicit casts on stable numeric/timestamp contract columns, table aliasing to keep SQL diffs clean and scoped, YAML document-start markers (---), avoiding warn-level dbt tests, and running cross-layer dbt tests only when inputs are current.",
         "Query cost & warehouse safety: unpruned full-table scans on clustered/partitioned tables, accidental Cartesian/fan-out joins, SELECT * in stable contract views, non-idempotent incremental/MERGE predicates, and unguarded backfill hazards.",
         "Dagster & pipeline integrity: asset dependency correctness, partition/backfill safety, idempotent materializations, and avoiding one-off Python policy scripts where native dbt/SQL tests or tooling belong.",
@@ -119,7 +120,16 @@
           }
         }
       ],
-      "adrs": []
+      "adrs": [
+        {
+          "id": "SF-0001",
+          "title": "Build reporting models natively through Kimball layers and Snowflake semantic views",
+          "source": {
+            "kind": "inline",
+            "content": "# SF-0001. Build reporting models natively through Kimball layers and Snowflake semantic views\n\nStatus: Accepted\n\n## Context\n\nIn a layered Kimball data warehouse (`base` -> `staging` -> `intermediate` -> `dimensions`/`facts` -> `semantic` -> `reports`), it is tempting to shortcut missing dimensions or metrics by:\n- Adding a cross-repository upstream source pointing at another repository's global or legacy warehouse reporting models.\n- Querying `base`, `staging`, `intermediate`, or raw `dim_*`/`fct_*` tables directly from a `rpt_*` report model instead of consuming a Snowflake semantic view (`sv_*`), and self-approving a local layering exception.\n\nBoth shortcuts couple warehouse builds to external schemas and refresh schedules, risk global-table scans, and fragment metric definitions away from the shared semantic layer.\n\n## Decision\n\nWhen adding or modifying models in a layered Kimball/dbt reporting repository:\n\n1. **Do not shortcut across warehouse repositories or legacy reporting schemas.** Do not add new cross-repo upstream sources pointing at another repository's reporting/mart models to pull missing domain attributes or metrics. Legacy exceptions for unrelated domains are not precedent.\n2. **Build missing sources and metrics natively through Kimball layers.**\n   - Declare raw ingested tables with explicit freshness metadata.\n   - Stage through `base/` and `staging/` (1:1 clean renames and normalization).\n   - Implement deduplication, precedence, and business logic in `intermediate/` (keep `int_` -> `int_` dependency chains shallow, max depth 2) with dbt unit tests locking edge cases.\n   - Expose attributes and measures on contract-enforced `dim_*` / `fct_*` models and publish them on the corresponding `sv_*` Snowflake semantic view.\n3. **Reports (`rpt_*`) must consume `sv_*` semantic views via `SEMANTIC_VIEW(...)`.** Never query `fct_*`, `dim_*`, `int_*`, `stg_*`, or `base_*` directly from a report model, and do not self-approve ad-hoc layering bypasses.\n4. **Reuse established semantic-view grain and metric definitions.** Prefer existing semantic views and their canonical grain over introducing a parallel raw-table grain or duplicated metric logic. Any genuine deviation requires explicit pre-approval from the warehouse repository owners.\n\n## Applicability\n\nMark this ADR `NOT_APPLICABLE` if the PR does not touch dbt/Dagster/Snowflake reporting models, semantic views, or Kimball warehouse layers."
+          }
+        }
+      ]
     }
   ]
 }
