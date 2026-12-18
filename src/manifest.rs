@@ -712,6 +712,8 @@ mod tests {
         assert!(agents[1].applicability_gate.is_none());
         assert_eq!(agents[2].id, "snowflake-quality");
         assert_eq!(agents[2].model.as_deref(), Some("google/gemini-3.8-flash"));
+        assert_eq!(agents[2].adrs.len(), 1);
+        assert_eq!(agents[2].adrs[0].id, "SF-0001");
         let gate = agents[2].applicability_gate.as_ref().unwrap();
         assert_eq!(gate.model, "google/gemini-decision-1");
         assert_eq!(gate.timeout_seconds, 60);
